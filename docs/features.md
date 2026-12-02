@@ -41,7 +41,9 @@ declaration-backed detail and documentation.
 Diagnostics cover syntax and structural errors, duplicate declarations,
 inheritance failures, unknown or invalid types, typed assignments and returns,
 known members and calls, argument count and types, invalid operators and casts,
-typed array operations, invalid constant expressions, missing or nonconstant
+typed array and dictionary operations, abstract classes, method override
+signatures, static access, property accessors, declaration cycles, invalid
+constant expressions, missing or nonconstant
 `preload()` paths, and invalid control flow. Constant preload paths may be built
 from other string constants, concatenation, formatting, and safe `String()`
 construction. The lexical pass also checks string escapes and indentation.
@@ -50,8 +52,11 @@ The server avoids speculative errors for dynamic `Variant`, `Dictionary`, node
 paths, and unresolved expressions. File-watch notifications and a portable disk
 poll keep unopened files current without replacing unsaved editor buffers.
 
-Warnings include unused and shadowed declarations, unreachable statements,
-covered match patterns, no-effect expressions, and unsafe void returns. Warning
+Warnings include unused and unassigned declarations, shadowing and confusable
+usage, unreachable statements and match patterns, unsafe calls and casts,
+numeric and enum conversions, await usage, tool/onready/export rules, and
+no-effect expressions. See the [warning coverage catalog](../tests/diagnostics/warning_coverage.md)
+for the categories exercised by the corpus and the remaining deferred warnings. Warning
 levels and directory rules follow the GDScript settings in `project.godot`.
 
 Use `@warning_ignore("unused_variable")` on a declaration or statement, or
@@ -63,11 +68,14 @@ diagnostic codes use kebab-case.
 ## Compatibility
 
 Godot 4.6 and 4.7 are supported, and conformance is tested against Godot's own
-GDScript test suite for 4.6.3 and 4.7.2 (see `tests/conformance`). The target
+GDScript test suite for 4.6.3 and 4.7.2, with no remaining diagnostic gaps
+under the corpus comparison rules (see `tests/conformance`). The target
 version comes from the project's `project.godot`; see
 [native API selection](configuration.md#native-api-selection). Newer, unmodeled
 versions validate known annotations while accepting unknown annotation names. Older reduced API snapshots load conservatively and
-omit operator checks when the required metadata is unavailable.
+omit operator, abstract-native-class, and read-only-property checks when the
+required metadata is unavailable. Version 4.7 overrides inherit explicit parent
+return types; the 4.6 behavior is retained for 4.6 projects.
 
 Full warning parity and typed-dictionary and mutating-container-method checks
 are not yet implemented.

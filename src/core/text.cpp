@@ -1,5 +1,6 @@
 #include "core/text.hpp"
 #include "core/unicode_identifiers.inc"
+#include "core/unicode_confusables.inc"
 
 #include <algorithm>
 #include <cctype>
@@ -36,6 +37,26 @@ bool in_ranges(char32_t value, const unicode::CharRange (&ranges)[N]) {
 
 bool identifier_byte(char value) {
 	return std::isalnum(static_cast<unsigned char>(value)) || value == '_' || static_cast<unsigned char>(value) >= 0x80;
+}
+std::string identifier_skeleton(std::string_view text) {
+	std::string result;
+	for (size_t offset = 0; offset < text.size();) {
+		auto width = std::min(utf8_width(static_cast<unsigned char>(text[offset])), text.size() - offset);
+		auto point = codepoint(text, offset, width);
+		auto found = std::lower_bound(std::begin(unicode::ascii_confusables), std::end(unicode::ascii_confusables), point,
+			[](const auto &entry, char32_t value) { return entry.codepoint < value; });
+		if (found != std::end(unicode::ascii_confusables) && found->codepoint == point) result += found->replacement;
+		else result.append(text.substr(offset, width));
+		offset += width;
+	}
+	return result;
+}
+bool confusable_identifier(std::string_view value) {
+	bool latin = false, non_ascii = false;
+	for (unsigned char c : value) { latin |= c < 0x80 && std::isalpha(c); non_ascii |= c >= 0x80; }
+	if (!latin || !non_ascii) return false;
+	auto skeleton = identifier_skeleton(value);
+	return std::all_of(skeleton.begin(), skeleton.end(), [](unsigned char c) { return c < 0x80; });
 }
 bool identifier_start_byte(char value) {
 	return std::isalpha(static_cast<unsigned char>(value)) || value == '_' || static_cast<unsigned char>(value) >= 0x80;

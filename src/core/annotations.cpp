@@ -68,7 +68,7 @@ void add_4_6_3_annotations(AnnotationRegistry &registry) {
 	add(spec("export_group", Target::Standalone, {string, optional_string}, false, AnnotationRule::ExportGroup));
 	add(spec("export_subgroup", Target::Standalone, {string, optional_string}, false, AnnotationRule::ExportGroup));
 
-	add(spec("warning_ignore", class_level | Target::Statement, {string}, true, AnnotationRule::WarningIgnore));
+	add(spec("warning_ignore", class_level | Target::Statement | Target::Script, {string}, true, AnnotationRule::WarningIgnore));
 	add(spec("warning_ignore_start", Target::Standalone, {string}, true, AnnotationRule::WarningRegion, true));
 	add(spec("warning_ignore_restore", Target::Standalone, {string}, true, AnnotationRule::WarningRegion, true));
 	add(spec("rpc", Target::Function, {optional_string, optional_string, optional_string, optional_integer},
@@ -328,7 +328,8 @@ private:
 			node.kind == "body" || node.kind == "match_body";
 		if (container) {
 			uint32_t root_barrier = std::numeric_limits<uint32_t>::max();
-			if (root) for (const auto &child : node.children) if (child.kind != "annotation" && child.kind != "comment") {
+			if (root) for (const auto &child : node.children) if (child.kind != "annotation" && child.kind != "comment" &&
+					!(child.kind == "expression_statement" && child.children.size() == 1 && child.children.front().kind == "string")) {
 				root_barrier = child.start_byte; break;
 			}
 			for (size_t index = 0; index < node.children.size(); ++index) {
@@ -344,6 +345,11 @@ private:
 					if (root && at_script_top) level = level | AnnotationTarget::Script;
 					const SyntaxNode *target_node = next_target(node, index);
 					AnnotationTarget target = target_node ? declaration_target(*target_node, class_scope) : AnnotationTarget::None;
+					if (name == "warning_ignore" && at_script_top && target_node &&
+							(target_node->kind == "extends_statement" || target_node->kind == "class_name_statement")) {
+						target_node = &node;
+						target = AnnotationTarget::Script;
+					}
 					if (definition && annotation_target_has(definition->targets, AnnotationTarget::Standalone)) {
 						target_node = nullptr; target = AnnotationTarget::Standalone;
 					} else if (definition && annotation_target_has(definition->targets, AnnotationTarget::Script)) {
@@ -516,6 +522,17 @@ private:
 			}
 			return {};
 		}
+		if (node.kind == "call") {
+			auto *arguments = field(node, "arguments");
+			if (arguments && arguments->children.size() == 1 && !node.children.empty()) {
+				auto function = trim(document.text(node.children.front()));
+				if (function == "absi" || function == "absf" || function == "abs") {
+					auto value = reduce(arguments->children.front());
+					if (auto integer = std::get_if<int64_t>(&value.value); integer && *integer != std::numeric_limits<int64_t>::min()) { *integer = std::abs(*integer); return value; }
+					if (auto number = std::get_if<double>(&value.value)) { *number = std::abs(*number); return value; }
+				}
+			}
+		}
 		if (node.kind == "call" || node.kind == "attribute_call" || node.kind == "await_expression") {
 			return {ConstantStatus::NonConstant, {}, {}};
 		}
@@ -576,7 +593,9 @@ private:
 	}
 
 	bool has_static(const SyntaxNode *node) const {
-		return node && (field(*node, "static") != nullptr || trim(document.text(*node)).starts_with("static "));
+		if (!node) return false;
+		return field(*node, "static") || std::any_of(node->children.begin(), node->children.end(),
+			[](const SyntaxNode &child) { return child.kind == "static_keyword"; });
 	}
 
 	const ClassRecord *owner(const Use &use) const {
@@ -594,7 +613,8 @@ private:
 		std::unordered_set<const ClassRecord *> reported;
 		for (const auto &[record, function] : abstract_functions) {
 			if (auto *body = field(*function, "body")) {
-				analysis.issues.push_back({body->range, "An abstract function cannot have a body."});
+				auto range = body->children.empty() ? body->range : body->children.front().range;
+				analysis.issues.push_back({range, "An abstract function cannot have a body."});
 			}
 			if (!record || abstract_classes.contains(record) || !reported.insert(record).second) continue;
 			analysis.issues.push_back({record->symbol.range, "Class \"" + record->symbol.name +
@@ -794,6 +814,13 @@ private:
 			}
 			if (!region) {
 				Range target = use.target_node ? use.target_node->range : use.annotation->range;
+				if (use.target_node) {
+					if (auto *body = field(*use.target_node, "body")) {
+						target.end = body->range.start;
+						if (!body->children.empty() && body->children.front().range.start.line == body->range.start.line) target.end = body->range.end;
+					}
+					if (auto *accessors = field(*use.target_node, "setget")) target.end = accessors->range.start;
+				}
 				analysis.suppressions.add(name, target);
 			} else if (use.name == "warning_ignore_start") {
 				if (auto found = warning_regions.find(name); found != warning_regions.end()) {

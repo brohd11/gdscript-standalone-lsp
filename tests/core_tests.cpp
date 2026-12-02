@@ -631,7 +631,7 @@ int main() {
 	std::vector<std::string> native_instance_names;
 	for (auto *member : native_instance_members) native_instance_names.push_back(member->name);
 	expect(native_instance_names == std::vector<std::string>({
-		"reference_method", "native_takes", "_native_virtual", "ref_static", "get_class", "object_static"}),
+		"reference_method", "native_takes", "_native_virtual", "ref_static", "get_class", "free", "object_static"}),
 		"native members preserve API order, static tails, and nearest-first inheritance");
 	auto native_type_members = workspace.native_api().members("RefCounted", MemberAccess::Type);
 	std::vector<std::string> native_type_names;
@@ -1278,7 +1278,8 @@ int main() {
 		"reserved variable name receives Godot's parser message on the identifier range");
 	expect(gdscript_reserved_words().size() == 44 && is_gdscript_reserved_identifier("class") &&
 		is_gdscript_reserved_identifier("while") && is_gdscript_reserved_identifier("true") &&
-		is_gdscript_reserved_identifier("PI") && is_gdscript_reserved_identifier("_") &&
+		!is_gdscript_reserved_identifier("PI") && !is_gdscript_reserved_identifier("match") &&
+		!is_gdscript_reserved_identifier("when") && is_gdscript_reserved_identifier("_") &&
 		!is_gdscript_reserved_identifier("String") && !is_gdscript_reserved_identifier("Node") &&
 		!is_gdscript_reserved_identifier("print") && !is_gdscript_reserved_identifier("get") &&
 		!is_gdscript_reserved_identifier("set"),

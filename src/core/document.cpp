@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstring>
 #include <cstdlib>
 #include <functional>
@@ -528,6 +529,18 @@ Symbol parameter_symbol(TSNode node, const Symbol &function, std::string_view so
 	return result;
 }
 
+bool has_annotation(TSNode node, std::string_view name, std::string_view source) {
+	for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
+		auto child = ts_node_named_child(node, i);
+		if ((node_type(child) == "annotations" || node_type(child) == "class_name_statement") && has_annotation(child, name, source)) return true;
+		if (node_type(child) == "annotation") {
+			auto spelling = trim(node_text(child, source));
+			if (spelling == "@" + std::string(name)) return true;
+		}
+	}
+	return false;
+}
+
 Symbol function_symbol(TSNode node, const std::string &uri, const std::string &owner_id, std::string_view source, const SourceLexicalMap &lexical) {
 	Symbol symbol;
 	auto name_node = field(node, "name");
@@ -541,6 +554,7 @@ Symbol function_symbol(TSNode node, const std::string &uri, const std::string &o
 	symbol.selection_range = ts_node_is_null(name_node) ? symbol.range : node_range(name_node, source);
 	symbol.declared_type = trim(node_text(field(node, "return_type"), source));
 	symbol.is_static = has_named_child(node, "static_keyword");
+	symbol.is_abstract = has_annotation(node, "abstract", source);
 	auto body = field(node, "body");
 	symbol.body_recovered = ts_node_is_null(body) || ts_node_has_error(node);
 	symbol.detail = (symbol.is_static ? "static func " : "func ") + symbol.name + "(";
@@ -910,6 +924,8 @@ void Document::analyze() {
 	root_class.symbol.kind = SymbolKind::Class;
 	root_class.symbol.range = {{0, 0}, byte_to_position(source_, source_.size())};
 	root_class.symbol.selection_range = {{0, 0}, {0, 0}};
+	root_class.symbol.is_abstract = has_annotation(root, "abstract", source_);
+	root_class.symbol.is_tool = has_annotation(root, "tool", source_);
 
 	std::function<void(TSNode, ClassRecord &, const std::string &)> collect_class;
 	collect_class = [&](TSNode container, ClassRecord &record, const std::string &owner_id) {
@@ -956,8 +972,10 @@ void Document::analyze() {
 				}
 				if (type == "enum_definition") {
 					auto body = field(child, "body");
+					std::optional<int64_t> next_value = 0;
 					for (uint32_t value_index = 0; value_index < ts_node_named_child_count(body); ++value_index) {
 						auto enumerator = ts_node_named_child(body, value_index);
+						if (node_type(enumerator) != "enumerator") continue;
 						auto value_node = field(enumerator, "left");
 						Symbol value;
 						value.name = trim(node_text(value_node, source_));
@@ -968,6 +986,19 @@ void Document::analyze() {
 						value.range = node_range(enumerator, source_);
 						value.selection_range = node_range(value_node, source_);
 						value.declared_type = "int";
+						value.enum_owner = symbol.name.empty() ? owner_id + "::<anonymous>" : symbol.id;
+						auto expression = field(enumerator, "right");
+						if (ts_node_is_null(expression)) value.initializer = next_value ? std::to_string(*next_value) : "";
+						else {
+							value.initializer = trim(node_text(expression, source_));
+							auto literal = value.initializer;
+							literal.erase(std::remove(literal.begin(), literal.end(), '_'), literal.end());
+							int64_t integer = 0;
+							auto [end, error] = std::from_chars(literal.data(), literal.data() + literal.size(), integer);
+							next_value = error == std::errc{} && end == literal.data() + literal.size() ? std::optional<int64_t>(integer) : std::nullopt;
+						}
+						if (next_value && *next_value < std::numeric_limits<int64_t>::max()) ++*next_value;
+						else next_value.reset();
 						if (symbol.name.empty()) record.members.push_back(std::move(value));
 						else symbol.children.push_back(std::move(value));
 					}
@@ -984,6 +1015,7 @@ void Document::analyze() {
 				inner.symbol.qualified_name = inner.symbol.id;
 				inner.symbol.uri = uri_;
 				inner.symbol.kind = SymbolKind::Class;
+				inner.symbol.is_abstract = has_annotation(child, "abstract", source_);
 				inner.symbol.range = node_range(child, source_);
 				inner.symbol.range.end = byte_to_position(source_, source_.size());
 				auto header_start = static_cast<size_t>(ts_node_start_byte(child));
@@ -1032,6 +1064,12 @@ void Document::analyze() {
 		auto extent = function_extent(source_, code, line);
 		if (extent.valid) {
 			auto header_position = byte_to_position(source_, extent.keyword);
+			bool in_lambda = false;
+			walk_syntax(syntax_root_, [&](const SyntaxNode &node) {
+				if (node.kind == "lambda" && !node.has_error && std::none_of(node.children.begin(), node.children.end(), [](const SyntaxNode &child) { return child.field == "name"; }) && node.range.contains(header_position)) in_lambda = true;
+				return !in_lambda && node.range.contains(header_position);
+			});
+			if (in_lambda) { line = line_end(source_, line); if (line < source_.size()) ++line; continue; }
 			auto name_position = byte_to_position(source_, extent.name_start);
 			auto name = std::string(source_.substr(extent.name_start, extent.name_end - extent.name_start));
 			ClassRecord *owner = classes_.empty() ? nullptr : &classes_.front();

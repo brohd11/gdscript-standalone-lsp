@@ -12,7 +12,7 @@ MEMBER_KEYS = ("methods", "constructors", "members", "properties", "signals", "c
 def reduce_member(member: dict) -> dict:
     result = {
         key: member[key]
-        for key in ("name", "type", "return_type", "is_static", "is_vararg", "default_value")
+        for key in ("name", "type", "return_type", "is_static", "is_const", "is_vararg", "default_value", "getter", "setter", "value")
         if key in member
     }
     if member.get("is_virtual") is True:
@@ -39,7 +39,7 @@ def reduce_member(member: dict) -> dict:
 
 
 def reduce_class(value: dict) -> dict:
-    result = {key: value[key] for key in ("name", "inherits") if key in value}
+    result = {key: value[key] for key in ("name", "inherits", "is_instantiable") if key in value}
     for key in MEMBER_KEYS:
         if isinstance(value.get(key), list):
             result[key] = [reduce_member(member) for member in value[key] if isinstance(member, dict)]
@@ -59,7 +59,7 @@ def main() -> int:
     destination = pathlib.Path(sys.argv[2])
     data = json.loads(source.read_text(encoding="utf-8"))
     reduced = {
-        "gdscript_lsp_schema": 3,
+        "gdscript_lsp_schema": 4,
         "header": data.get("header", {}),
         "builtin_classes": [reduce_class(value) for value in data.get("builtin_classes", [])],
         "classes": [reduce_class(value) for value in data.get("classes", [])],

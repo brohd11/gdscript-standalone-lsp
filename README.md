@@ -9,7 +9,8 @@ document symbols, and diagnostics.
 Along with the standalone nature, some custom completions are included. For example, better enum suggestions.
 
 Diagnostics and completion are tested against Godot's own GDScript test suite for 4.6 and 4.7.
-Mostly non-parsable errors are targeted. An optional bridge can use Godot itself for diagnostics
+Both pinned diagnostic corpora pass completely; exact message wording remains report-only.
+An optional bridge can use Godot itself for diagnostics
 while keeping the extended completions.
 
 The Godot API is bundled for 4.6 and 4.7 and chosen from the project's version in `project.godot`.

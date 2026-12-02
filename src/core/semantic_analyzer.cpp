@@ -54,6 +54,9 @@ struct Binding {
 	Range range;
 	bool read = false;
 	bool written = false;
+	bool assigned = true;
+	bool default_initialized = false;
+	size_t function_depth = 0;
 };
 
 enum class ConstantState {
@@ -69,12 +72,21 @@ struct Value {
 	std::shared_ptr<Binding> binding;
 	std::vector<Value> elements;
 	bool array_literal = false;
+	bool dictionary_literal = false;
+	bool enum_namespace = false;
 	std::vector<CallableSignature> signatures;
 	bool resolved = false;
 	bool callable = false;
 	ConstantState constant = ConstantState::Unknown;
 	ReducedValue reduced;
 	bool suppress_invalid_constant = false;
+	bool immutable = false;
+	bool hard_type = true;
+	bool coroutine = false;
+	bool explicit_return_type = false;
+	bool superclass_receiver = false;
+	bool native_property_copy = false;
+	bool temporary_native_property = false;
 	// Script signature type names are relative to the class that declares the
 	// callable, not the class containing the call site.
 	std::string callable_context_id;
@@ -205,7 +217,7 @@ bool constant_math_utility(std::string_view name) {
 
 bool foldable_builtin_constructor(std::string_view name) {
 	static const std::unordered_set<std::string_view> reference_backed = {
-		"Object", "Dictionary", "Array", "PackedByteArray", "PackedInt32Array", "PackedInt64Array",
+		"Object", "PackedByteArray", "PackedInt32Array", "PackedInt64Array",
 		"PackedFloat32Array", "PackedFloat64Array", "PackedStringArray", "PackedVector2Array",
 		"PackedVector3Array", "PackedColorArray", "PackedVector4Array",
 	};
@@ -221,9 +233,20 @@ public:
 			workspace(p_workspace), document(p_document), suppressions(p_suppressions) {}
 
 	std::vector<Diagnostic> run() {
+		if (trim(document.lexical().masked_text(document.source(), 0, document.source().size())).empty() &&
+				document.lexical().spans().end() == std::find_if(document.lexical().spans().begin(), document.lexical().spans().end(),
+					[](const auto &span) { return span.kind != SourceLexicalKind::Comment; }))
+			warn("empty-file", "Empty script file.", {{0, 0}, {0, 0}});
 		collect_member_constants(document.syntax_root());
+		detect_declaration_cycles();
 		for (const auto &id : member_constant_order) resolve_member_constant(id);
 		analyze_class_container(document.syntax_root());
+		validate_classes();
+		walk_syntax(document.syntax_root(), [&](const SyntaxNode &node) {
+			if ((node.kind == "name" || node.kind == "get_node") && confusable_identifier(document.text(node)))
+				warn("confusable-identifier", "Identifier contains visually confusable characters.", node.range);
+			return true;
+		});
 		return std::move(diagnostics);
 	}
 
@@ -250,6 +273,12 @@ private:
 		bool damaged = false;
 	};
 	std::vector<FunctionBindings> functions;
+	bool static_context = false;
+	std::string current_function;
+	std::unordered_set<std::string> used_members;
+	std::unordered_set<std::string> cyclic_declarations;
+	std::vector<std::unordered_map<std::string, Position>> pending_locals;
+	std::vector<Range> active_blocks;
 
 	Value constant_value(ResolvedType type, ReducedValue reduced = {}) const {
 		Value result{std::move(type), {}, true, false};
@@ -285,6 +314,108 @@ private:
 		}
 	}
 
+	void detect_declaration_cycles() {
+		struct Declaration { const Symbol *symbol; const ClassRecord *owner; const SyntaxNode *expression; };
+		std::vector<Declaration> declarations;
+		std::unordered_map<std::string, size_t> indices;
+		auto position_key = [](Position position) { return (uint64_t(position.line) << 32) | position.character; };
+		std::unordered_map<uint64_t, const SyntaxNode *> syntax_declarations;
+		walk_syntax(document.syntax_root(), [&](const SyntaxNode &node) {
+			if (node.kind == "variable_statement" || node.kind == "const_statement" || node.kind == "function_definition" || node.kind == "enum_definition" || node.kind == "enumerator")
+				if (auto *name = field(node, node.kind == "enumerator" ? "left" : "name")) syntax_declarations[position_key(name->range.start)] = &node;
+			return true;
+		});
+		for (const auto &record : document.classes()) for (const auto &symbol : record.members) {
+			if (symbol.kind != SymbolKind::Constant && symbol.kind != SymbolKind::Variable && symbol.kind != SymbolKind::Enum && symbol.kind != SymbolKind::Method) continue;
+			const SyntaxNode *expression = nullptr;
+			if (auto found = syntax_declarations.find(position_key(symbol.selection_range.start)); found != syntax_declarations.end()) {
+				const auto &node = *found->second;
+				expression = symbol.kind == SymbolKind::Method ? field(node, "parameters") : symbol.kind == SymbolKind::Enum ? &node : field(node, node.kind == "enumerator" ? "right" : "value");
+			}
+			indices[symbol.id] = declarations.size();
+			declarations.push_back({&symbol, &record, expression});
+		}
+		std::vector<std::vector<size_t>> edges(declarations.size()), reverse(declarations.size());
+		for (size_t index = 0; index < declarations.size(); ++index) {
+			const auto &declaration = declarations[index];
+			auto depend = [&](const std::string &id) { if (auto target = indices.find(id); target != indices.end()) edges[index].push_back(target->second); };
+			if (declaration.symbol->kind == SymbolKind::Method) {
+				if (auto *base = workspace.find_class(declaration.owner->base_class_id))
+					if (auto *parent = workspace.find_member(*base, declaration.symbol->name)) depend(parent->id);
+			}
+			std::unordered_set<const SyntaxNode *> member_names;
+			if (declaration.expression) walk_syntax(*declaration.expression, [&](const SyntaxNode &node) {
+				if (node.kind == "attribute") for (size_t i = 1; i < node.children.size(); ++i) {
+					const auto &part = node.children[i];
+					if (part.kind == "identifier") member_names.insert(&part);
+					if (part.kind == "attribute_call") {
+						if (auto *name = first_identifier(part)) member_names.insert(name);
+						if (auto *arguments = field(part, "arguments")) {
+							std::vector<std::string> stack;
+							auto prefix = std::string(document.source().substr(node.start_byte, arguments->start_byte - node.start_byte));
+							auto type = workspace.infer_expression(prefix, document, declaration.owner, node.range.start, stack);
+							if (type.kind == TypeKind::Callable) depend(type.symbol_id);
+						}
+					}
+				}
+				return true;
+			});
+			if (declaration.expression) walk_syntax(*declaration.expression, [&](const SyntaxNode &node) {
+				if (node.kind == "lambda") {
+					if (auto *parameters = field(node, "parameters")) walk_syntax(*parameters, [&](const SyntaxNode &part) {
+						if (part.kind == "identifier") if (auto *symbol = workspace.resolve_identifier(document, declaration.owner, text(document, part), part.range.start)) depend(symbol->id);
+						return true;
+					});
+					return false;
+				}
+				if (node.kind == "identifier" && !member_names.contains(&node)) {
+					if (auto *symbol = workspace.resolve_identifier(document, declaration.owner, text(document, node), node.range.start)) depend(symbol->id);
+				}
+				if (node.kind == "call") {
+					const SyntaxNode *callee = nullptr;
+					for (const auto &child : node.children) if (child.field != "arguments") { callee = &child; break; }
+					if (callee) {
+						std::vector<std::string> stack;
+						auto type = workspace.infer_expression(text(document, *callee), document, declaration.owner, callee->range.start, stack);
+						if (type.kind == TypeKind::Callable) depend(type.symbol_id);
+					}
+				}
+				return true;
+			});
+			std::sort(edges[index].begin(), edges[index].end());
+			edges[index].erase(std::unique(edges[index].begin(), edges[index].end()), edges[index].end());
+			for (auto target : edges[index]) reverse[target].push_back(index);
+		}
+		// Iterative Kosaraju keeps long declaration chains off the C++ call stack.
+		std::vector<bool> visited(declarations.size());
+		std::vector<size_t> order;
+		for (size_t root = 0; root < declarations.size(); ++root) {
+			if (visited[root]) continue;
+			std::vector<std::pair<size_t, size_t>> pending{{root, 0}};
+			visited[root] = true;
+			while (!pending.empty()) {
+				auto &[node, next] = pending.back();
+				if (next == edges[node].size()) { order.push_back(node); pending.pop_back(); continue; }
+				auto target = edges[node][next++];
+				if (!visited[target]) { visited[target] = true; pending.emplace_back(target, 0); }
+			}
+		}
+		std::fill(visited.begin(), visited.end(), false);
+		for (auto position = order.rbegin(); position != order.rend(); ++position) {
+			if (visited[*position]) continue;
+			std::vector<size_t> pending{*position}, component;
+			visited[*position] = true;
+			while (!pending.empty()) {
+				auto node = pending.back(); pending.pop_back(); component.push_back(node);
+				for (auto target : reverse[node]) if (!visited[target]) { visited[target] = true; pending.push_back(target); }
+			}
+			if (component.size() == 1 && std::find(edges[*position].begin(), edges[*position].end(), *position) == edges[*position].end()) continue;
+			auto latest = *std::max_element(component.begin(), component.end(), [&](size_t a, size_t b) { return declarations[a].symbol->selection_range.start < declarations[b].symbol->selection_range.start; });
+			for (auto node : component) cyclic_declarations.insert(declarations[node].symbol->id);
+			add("cyclic-reference", "Could not resolve member: cyclic reference in declaration dependencies.", declarations[latest].symbol->selection_range);
+		}
+	}
+
 	void report_invalid_constant(const SyntaxNode &node, const SyntaxNode &value) {
 		auto *name = field(node, "name");
 		if (!name) return;
@@ -293,6 +424,7 @@ private:
 	}
 
 	Value resolve_member_constant(const std::string &id) {
+		if (cyclic_declarations.contains(id)) { Value result; result.suppress_invalid_constant = true; return result; }
 		if (auto found = resolved_constants.find(id); found != resolved_constants.end()) return found->second;
 		auto declaration = member_constants.find(id);
 		if (declaration == member_constants.end()) return {};
@@ -331,6 +463,7 @@ private:
 		if (!functions.empty()) {
 			if (!unused.empty()) {
 				value.binding = std::make_shared<Binding>(Binding{spelling, unused, name.range});
+				value.binding->function_depth = functions.size();
 				functions.back().declarations.push_back(value.binding);
 			}
 			if (!functions.back().damaged && current_class) {
@@ -339,7 +472,7 @@ private:
 				std::string code;
 				if (shadow) code = "shadowed-variable";
 				else if (current_class->inheritance_error.empty() &&
-					(workspace.find_member(*current_class, spelling) || workspace.native_api_.find_member(workspace.native_base(*current_class), spelling)))
+					(workspace.find_member(*current_class, spelling) || (spelling != "script" && workspace.native_api_.find_member(workspace.native_base(*current_class), spelling))))
 					code = "shadowed-variable-base-class";
 				else if (workspace.global_classes_.contains(spelling) || workspace.autoloads_.contains(spelling) ||
 					workspace.native_api_.has_class(spelling) || workspace.native_api_.has_global_symbol(spelling) ||
@@ -347,6 +480,11 @@ private:
 					code = "shadowed-global-identifier";
 				if (!code.empty()) warn(code, "The local declaration \"" + spelling + "\" shadows an existing declaration.", name.range);
 			}
+		}
+		if (!pending_locals.empty()) {
+			for (size_t i = 0; i + 1 < pending_locals.size(); ++i) if (auto future = pending_locals[i].find(spelling); future != pending_locals[i].end() && name.range.start < future->second)
+				warn("confusable-local-declaration", "Variable is declared below in a parent block.", name.range);
+			pending_locals.back().erase(spelling);
 		}
 		scopes.back()[spelling] = std::move(value);
 	}
@@ -368,6 +506,11 @@ private:
 	CallableSignature script_signature(const Symbol &function) const {
 		CallableSignature result;
 		result.return_type = function.declared_type.empty() ? "Variant" : function.declared_type;
+		if (function.declared_type.empty()) {
+			std::vector<std::string> stack;
+			auto type = workspace.callable_return_type(function, document, stack);
+			result.return_type = type.kind == TypeKind::ScriptClass ? type.symbol_id : type.display();
+		}
 		for (const auto &child : function.children) {
 			if (!child.is_parameter) continue;
 			if (child.is_variadic) {
@@ -376,6 +519,7 @@ private:
 			}
 			result.arguments.push_back({child.name, child.declared_type.empty() ? "Variant" : child.declared_type,
 				!child.initializer.empty()});
+			result.arguments.back().hard_type = !child.declared_type.empty() || child.is_inferred;
 		}
 		return result;
 	}
@@ -399,16 +543,31 @@ private:
 	}
 
 	Value symbol_value(const Symbol &symbol, Position position) {
+		used_members.insert(symbol.id);
 		if (symbol.kind == SymbolKind::Constant) {
-			if (member_constants.contains(symbol.id)) return resolve_member_constant(symbol.id);
+			if (member_constants.contains(symbol.id)) { auto value = resolve_member_constant(symbol.id); value.immutable = true; return value; }
 		}
 		Value result;
+		result.immutable = symbol.kind == SymbolKind::Constant || symbol.kind == SymbolKind::Enum || symbol.kind == SymbolKind::Event;
 		result.resolved = true;
+		result.enum_namespace = symbol.kind == SymbolKind::Enum;
+		result.hard_type = symbol.kind != SymbolKind::Variable || symbol.is_inferred || !symbol.declared_type.empty();
 		if (symbol.kind == SymbolKind::Method || symbol.kind == SymbolKind::Constructor) {
+			result.immutable = true;
+			result.hard_type = true;
 			result.type = {TypeKind::Callable, "Callable", symbol.id};
 			result.callable = true;
 			result.constant = ConstantState::Runtime;
 			result.signatures.push_back(script_signature(symbol));
+			result.explicit_return_type = !symbol.declared_type.empty();
+			if (auto *owner_document = workspace.find_document(symbol.uri)) {
+				walk_syntax(owner_document->syntax_root(), [&](const SyntaxNode &node) {
+					if (!symbol.range.contains(node.range.start) && !node.range.contains(symbol.range.start)) return false;
+					if (node.kind == "lambda") return false;
+					if (node.kind == "await_expression" && symbol.range.contains(node.range.start)) result.coroutine = true;
+					return true;
+				});
+			}
 			if (auto owner = workspace.symbol_owners_.find(symbol.id); owner != workspace.symbol_owners_.end()) {
 				result.callable_context_id = owner->second;
 			}
@@ -416,6 +575,10 @@ private:
 		}
 		std::vector<std::string> stack;
 		result.type = workspace.type_of_symbol(symbol, document, position, stack);
+		if (!symbol.enum_owner.empty()) {
+			result.type = {TypeKind::Enum, symbol.enum_owner.substr(symbol.enum_owner.rfind("::") + 2), symbol.enum_owner};
+			if (auto integer = integer_literal_value(symbol.initializer)) result.reduced = *integer;
+		}
 		if (symbol.kind == SymbolKind::Constant || symbol.kind == SymbolKind::Enum ||
 				symbol.kind == SymbolKind::Class) {
 			result.constant = ConstantState::Constant;
@@ -425,18 +588,33 @@ private:
 		} else {
 			result.constant = ConstantState::Runtime;
 		}
+		if (!result.hard_type) {
+			std::vector<std::string> stack;
+			result.type = workspace.hinted_type_of_symbol(symbol, document, position, stack);
+		}
 		return result;
 	}
 
 	Value resolve_name(std::string_view name, Position position, bool call_target, Range range,
 			bool read = true, bool allow_pseudo_type = false) {
 		if (name.empty()) return {};
+		for (size_t i = 0; i < pending_locals.size(); ++i) if (pending_locals[i].contains(std::string(name))) {
+			bool locally_bound = false;
+			for (const auto &scope : scopes) if (auto found = scope.find(std::string(name)); found != scope.end() && found->second.binding && active_blocks[i].contains(found->second.binding->range.start)) locally_bound = true;
+			if (!locally_bound) warn("confusable-local-usage", "Identifier will be shadowed below in this block.", range);
+			break;
+		}
 		for (auto scope = scopes.rbegin(); scope != scopes.rend(); ++scope) {
 			if (auto found = scope->find(std::string(name)); found != scope->end()) {
-				if (found->second.binding && read) found->second.binding->read = true;
+				if (found->second.binding && read) {
+					found->second.binding->read = true;
+					if (!found->second.binding->assigned && !found->second.binding->default_initialized) warn("unassigned-variable", "Variable is used before being assigned.", range);
+				}
 				if (call_target && !found->second.callable) {
 					if (auto *utility = workspace.native_api_.find_utility_function(name)) {
-						return {{TypeKind::Callable, "Callable", "utility:" + std::string(name)}, {*utility}, true, true};
+						auto result = Value{{TypeKind::Callable, "Callable", "utility:" + std::string(name)}, {*utility}, true, true};
+						result.constant = ConstantState::Constant;
+						return result;
 					}
 					if (auto *builtin = find_gdscript_builtin_function(name)) {
 						return {{TypeKind::Callable, "Callable", "builtin:" + std::string(name)}, {builtin->signature}, true, true};
@@ -446,14 +624,24 @@ private:
 			}
 		}
 		if (name == "self" && current_class) {
-			return {{TypeKind::ScriptClass, current_class->symbol.name, current_class->symbol.id, true}, {}, true, false};
+			auto result = Value{{TypeKind::ScriptClass, current_class->symbol.name, current_class->symbol.id, true}, {}, true, false};
+			result.constant = ConstantState::Unknown;
+			return result;
 		}
 		if (name == "super" && current_class && !current_class->base_class_id.empty()) {
+			if (call_target) {
+				if (auto *base = workspace.find_class(current_class->base_class_id))
+					if (auto *method = workspace.find_member(*base, current_function)) return symbol_value(*method, position);
+			}
 			if (current_class->base_class_id.starts_with("native:")) {
 				return {{TypeKind::NativeClass, current_class->base_class_id.substr(7), current_class->base_class_id, true}, {}, true, false};
 			}
 			auto *base = workspace.find_class(current_class->base_class_id);
-			if (base) return {{TypeKind::ScriptClass, base->symbol.name, base->symbol.id, true}, {}, true, false};
+			if (base) {
+				auto result = Value{{TypeKind::ScriptClass, base->symbol.name, base->symbol.id, true}, {}, true, false};
+				result.superclass_receiver = true;
+				return result;
+			}
 		}
 		if (name == "new" && current_class) {
 			Value result{{TypeKind::Callable, "Callable"}, {}, true, true};
@@ -466,7 +654,12 @@ private:
 		}
 		if (current_class) {
 			if (auto *member = workspace.find_member(*current_class, name)) {
+				if (static_context && !is_type_level_member(*member)) add("static-instance-access", "Cannot access a non-static member from a static context.", range);
 				auto result = symbol_value(*member, position);
+				if (call_target && !result.callable) {
+					if (auto *utility = workspace.native_api_.find_utility_function(name)) return {{TypeKind::Callable, "Callable", "utility:" + std::string(name)}, {*utility}, true, true};
+					if (auto *builtin = find_gdscript_builtin_function(name)) return {{TypeKind::Callable, "Callable", "builtin:" + std::string(name)}, {builtin->signature}, true, true};
+				}
 				if (call_target && result.callable) {
 					if (auto *utility = workspace.native_api_.find_utility_function(name)) result.signatures.push_back(*utility);
 					if (auto *builtin = find_gdscript_builtin_function(name)) result.signatures.push_back(builtin->signature);
@@ -488,26 +681,30 @@ private:
 			return {{TypeKind::NativeClass, *singleton, "native:" + *singleton, true}, {}, true, false};
 		}
 		if (auto *utility = workspace.native_api_.find_utility_function(name)) {
-			return {{TypeKind::Callable, "Callable", "utility:" + std::string(name)}, {*utility}, true, true};
+			auto result = Value{{TypeKind::Callable, "Callable", "utility:" + std::string(name)}, {*utility}, true, true};
+			result.constant = ConstantState::Constant;
+			return result;
 		}
 		if (auto *builtin = find_gdscript_builtin_function(name)) {
 			return {{TypeKind::Callable, "Callable", "builtin:" + std::string(name)}, {builtin->signature}, true, true};
 		}
 		if (name == "range") {
-			return {{TypeKind::Callable, "Callable"}, {
+			return {{TypeKind::Callable, "Callable", "intrinsic:range"}, {
 				{"Array", {{"end", "int", false}}, false},
 				{"Array", {{"start", "int", false}, {"end", "int", false}}, false},
 				{"Array", {{"start", "int", false}, {"end", "int", false}, {"step", "int", false}}, false},
 			}, true, true};
 		}
 		if (name == "assert") {
-			return {{TypeKind::Callable, "Callable"}, {{"void", {{"condition", "bool", false}, {"message", "String", true}}, false}}, true, true};
+			return {{TypeKind::Callable, "Callable", "intrinsic:assert"}, {{"void", {{"condition", "bool", false}, {"message", "String", true}}, false}}, true, true};
 		}
 		if (name == "load" || name == "preload") {
 			return {{TypeKind::Callable, "Callable"}, {{"Variant", {{"path", "String", false}}, false}}, true, true};
 		}
 		if (workspace.native_api_.is_global_enum(name)) {
-			return constant_value({TypeKind::Enum, std::string(name), "global:" + std::string(name), false});
+			auto result = constant_value({TypeKind::Enum, std::string(name), "global:" + std::string(name), false});
+			result.enum_namespace = true;
+			return result;
 		}
 		if (auto enumeration = workspace.native_api_.global_enum_for_value(name)) {
 			auto result = constant_value({TypeKind::Enum, *enumeration, "global:" + *enumeration, false});
@@ -561,7 +758,9 @@ private:
 	Value native_member_value(const NativeMember &member) const {
 		Value result;
 		result.resolved = true;
+		result.immutable = member.kind == SymbolKind::Constant || member.kind == SymbolKind::Enum || member.kind == SymbolKind::Event || member.read_only.value_or(false);
 		if (member.kind == SymbolKind::Enum) {
+			result.enum_namespace = true;
 			result.type = {TypeKind::Enum, member.name, "nativeenum:" + member.owner + "." + member.name, false};
 		} else if (member.kind == SymbolKind::Event) {
 			result.type = {TypeKind::Signal, "Signal"};
@@ -572,6 +771,7 @@ private:
 		} else if (member.signature) {
 			result.type = {TypeKind::Callable, "Callable"};
 			result.signatures.push_back(*member.signature);
+			result.explicit_return_type = true;
 			result.callable = true;
 		} else {
 			result.type = member.kind == SymbolKind::Constant && member.type == "void" ?
@@ -583,6 +783,7 @@ private:
 		} else {
 			result.constant = ConstantState::Runtime;
 		}
+		result.native_property_copy = member.kind == SymbolKind::Property && !workspace.native_api_.is_builtin_class(member.owner) && result.type.kind == TypeKind::Builtin && result.type.name != "Array" && result.type.name != "Dictionary";
 		return result;
 	}
 
@@ -596,16 +797,43 @@ private:
 	Value member_value(const Value &receiver, std::string_view name, Range range,
 			MemberAccessKind access = MemberAccessKind::Property) {
 		if (!receiver.resolved || !receiver.type.known()) return {};
-		if (receiver.type.kind == TypeKind::Variant || (receiver.type.kind == TypeKind::Builtin && receiver.type.name == "Dictionary")) {
-			Value result{{TypeKind::Variant, "Variant"}, {}, true, false};
-			result.constant = receiver.constant;
+		if (workspace.target_version_ >= GodotVersion{4, 7, 0} && receiver.native_property_copy)
+			if (auto *method = workspace.native_api_.find_member(receiver.type.name, name); method && method->kind == SymbolKind::Method && !method->is_const)
+				warn("confusable-temporary-modification", "This modifies a temporary copy of a native property.", range);
+		if (receiver.type.kind == TypeKind::Callable && name == "call" && !receiver.signatures.empty()) {
+			auto result = receiver;
+			result.signatures = {{"Variant", {}, true, false}};
 			return result;
 		}
+		if (receiver.type.kind == TypeKind::Variant && !receiver.type.instance && workspace.native_api_.is_global_enum("Variant." + std::string(name))) {
+			auto result = constant_value({TypeKind::Enum, std::string(name), "global:Variant." + std::string(name), false});
+			result.enum_namespace = true;
+			return result;
+		}
+		if (receiver.type.kind == TypeKind::Variant || (receiver.type.kind == TypeKind::Builtin && receiver.type.name == "Dictionary" && !workspace.native_api_.find_member("Dictionary", name))) {
+			if (receiver.type.kind == TypeKind::Variant && access == MemberAccessKind::Method) warn("unsafe-method-access",
+				"Member is not present on the inferred type Variant.", range);
+			Value result{{TypeKind::Variant, "Variant"}, {}, true, false};
+			result.constant = receiver.constant;
+			result.immutable = receiver.immutable;
+			result.native_property_copy = receiver.native_property_copy;
+			result.temporary_native_property = receiver.temporary_native_property;
+			return result;
+		}
+		if (name == "new" && workspace.native_api_.singleton_type(receiver.type.name))
+			add("singleton-instantiation", "Cannot construct an engine singleton.", range);
 		if (name == "new" && !receiver.type.instance &&
 			(receiver.type.kind == TypeKind::ScriptClass || receiver.type.kind == TypeKind::NativeClass)) {
 			Value result{{TypeKind::Callable, "Callable"}, {}, true, true};
+			auto native_name = receiver.type.name;
+			if (receiver.type.kind == TypeKind::ScriptClass) {
+				if (auto *record = workspace.find_class(receiver.type.symbol_id)) native_name = workspace.native_base(*record);
+			}
+			if (auto *native = workspace.native_api_.find_class(native_name); native && native->instantiable == false)
+				add("abstract-instantiation", "Cannot construct a class based on abstract native class \"" + native_name + "\".", range);
 			if (receiver.type.kind == TypeKind::ScriptClass) {
 				auto *record = workspace.find_class(receiver.type.symbol_id);
+				if (record && record->symbol.is_abstract) add("abstract-instantiation", "Cannot construct an abstract class.", range);
 				auto *constructor = record ? workspace.find_member(*record, "_init") : nullptr;
 				if (constructor) result.signatures.push_back(script_signature(*constructor));
 				else result.signatures.push_back({});
@@ -623,6 +851,7 @@ private:
 		if (receiver.type.kind == TypeKind::ScriptClass) {
 			if (auto *record = workspace.find_class(receiver.type.symbol_id)) {
 				if (auto *member = workspace.find_member(*record, name)) {
+					if (receiver.superclass_receiver && member->is_abstract && access == MemberAccessKind::Method) add("abstract-call", "Cannot call an abstract superclass implementation.", range);
 					if (!receiver.type.instance && !is_type_level_member(*member)) {
 						auto method = member->kind == SymbolKind::Method || member->kind == SymbolKind::Function ||
 							member->kind == SymbolKind::Constructor;
@@ -631,10 +860,13 @@ private:
 						result.constant = ConstantState::Runtime;
 						return result;
 					}
-					return symbol_value(*member, range.start);
+					if (receiver.type.instance && member->is_static && access == MemberAccessKind::Method && !(current_class && receiver.type.symbol_id == current_class->symbol.id && receiver.constant == ConstantState::Unknown)) warn("static-called-on-instance", "Static method called on an instance.", range);
+					auto result = symbol_value(*member, range.start);
+					result.hard_type = result.hard_type && receiver.hard_type;
+					return result;
 				}
-				auto native = receiver.type.instance ? workspace.native_base(*record) :
-					(workspace.native_api_.has_class("GDScript") ? std::string("GDScript") : std::string("Script"));
+				auto native = workspace.native_base(*record);
+				if (!receiver.type.instance && !workspace.native_api_.find_member(native, name)) native = workspace.native_api_.has_class("GDScript") ? "GDScript" : "Script";
 				if (!native.empty()) if (auto *member = workspace.native_api_.find_member(native, name)) {
 					if (!receiver.type.instance && !is_type_level_member(*member)) {
 						add_instance_member_access(name, receiver.type, range, member->signature.has_value());
@@ -643,6 +875,10 @@ private:
 						return result;
 					}
 					auto result = native_member_value(*member);
+					result.hard_type = result.hard_type && receiver.hard_type;
+					if (result.callable && !receiver.type.arguments.empty()) for (auto &signature : result.signatures) {
+						if (signature.return_type == receiver.type.name) signature.return_type = receiver.type.display();
+					}
 					if (!result.callable && result.constant != ConstantState::Constant) result.constant = receiver.constant;
 					return result;
 				}
@@ -657,7 +893,17 @@ private:
 					result.constant = ConstantState::Runtime;
 					return result;
 				}
+				if (receiver.type.instance && member->is_static && access == MemberAccessKind::Method && !(current_class && receiver.type.symbol_id == current_class->symbol.id && receiver.constant == ConstantState::Unknown)) warn("static-called-on-instance", "Static method called on an instance.", range);
 				auto result = native_member_value(*member);
+				result.hard_type = receiver.hard_type;
+				if (receiver.type.kind == TypeKind::Builtin && receiver.type.name != "Array" && receiver.type.name != "Dictionary" && !receiver.type.name.starts_with("Packed")) result.binding = receiver.binding;
+				result.immutable = result.immutable || receiver.immutable;
+				result.temporary_native_property = receiver.native_property_copy || receiver.temporary_native_property;
+				result.native_property_copy |= receiver.native_property_copy;
+				result.hard_type = result.hard_type && receiver.hard_type;
+				if (result.callable && !receiver.type.arguments.empty()) for (auto &signature : result.signatures) {
+					if (signature.return_type == receiver.type.name) signature.return_type = receiver.type.display();
+				}
 				if (!result.callable && result.constant != ConstantState::Constant) result.constant = receiver.constant;
 				return result;
 			}
@@ -680,14 +926,21 @@ private:
 					for (const auto &value : member.children) if (value.name == name) {
 						auto result = symbol_value(value, range.start);
 						result.type = receiver.type;
+						result.enum_namespace = false;
 						result.type.declaration_id = value.id;
 						return result;
 					}
 				}
 			}
-			if (auto *member = workspace.native_api_.find_member("Dictionary", name)) return native_member_value(*member);
+			if (auto *member = workspace.native_api_.find_member("Dictionary", name)) {
+				if (receiver.type.symbol_id.starts_with("global:") || receiver.type.symbol_id.starts_with("nativeenum:"))
+					add("native-enum-as-value", "Native enums cannot be used as dictionaries.", range);
+				else if (!member->is_const) add("enum-mutation", "Cannot call a non-const Dictionary method on an enum.", range);
+				return native_member_value(*member);
+			}
 		}
-		if (receiver.type.instance && (receiver.type.kind == TypeKind::ScriptClass ||
+		if (!receiver.hard_type && receiver.type.kind == TypeKind::Builtin) return {{TypeKind::Variant, "Variant"}, {}, true, false};
+		if ((receiver.type.instance || (receiver.type.kind == TypeKind::ScriptClass && receiver.constant == ConstantState::Runtime)) && (receiver.type.kind == TypeKind::ScriptClass ||
 				receiver.type.kind == TypeKind::NativeClass)) {
 			auto method = access == MemberAccessKind::Method;
 			warn(method ? "unsafe-method-access" : "unsafe-property-access",
@@ -701,6 +954,8 @@ private:
 	}
 
 	Value require_value(Value value, Range range) {
+		if (value.enum_namespace && (value.type.symbol_id.starts_with("nativeenum:") || value.type.symbol_id.starts_with("global:")))
+			add("native-enum-as-value", "Native enums cannot be used on their own.", range);
 		if (value.resolved && value.type.kind == TypeKind::Void) {
 			add("void-value", "Cannot use the result of a call that returns void.", range);
 			return {};
@@ -709,6 +964,12 @@ private:
 	}
 
 	bool compatible_value(const ResolvedType &expected, const Value &value) const {
+		if (!value.hard_type) return true;
+		if (expected.name == "Dictionary" && expected.arguments.size() == 2 && value.dictionary_literal) {
+			for (size_t i = 0; i < value.elements.size(); ++i)
+				if (!compatible_value(expected.arguments[i % 2], value.elements[i])) return false;
+			return true;
+		}
 		if (expected.name == "Array" && !expected.arguments.empty() && value.array_literal) {
 			for (const auto &element : value.elements) if (!compatible_value(expected.arguments.front(), element)) return false;
 			return true;
@@ -717,6 +978,10 @@ private:
 	}
 
 	bool check_array(const ResolvedType &expected, const Value &value, const SyntaxNode &source) {
+		if (expected.name == "Dictionary" && expected.arguments.size() == 2 && value.dictionary_literal) {
+			if (!compatible_value(expected, value)) add("type-mismatch", "Dictionary key or value is incompatible with its declared type.", source.range);
+			return true;
+		}
 		if (expected.name != "Array" || expected.arguments.empty() || !value.array_literal) return false;
 		const SyntaxNode *array = &source;
 		while (array->kind == "parenthesized_expression" && !array->children.empty()) array = &array->children.front();
@@ -752,16 +1017,20 @@ private:
 		auto left = field(node, "left"), right = field(node, "right");
 		if (!left || !right) return {};
 		if (target_name.empty()) target_name = text(document, *right);
-		auto target = workspace.type_from_name(target_name, current_class);
+		auto target = resolve_type_name(target_name);
 		if (!target.known()) {
 			add("unknown-type", "Could not find cast type \"" + text(document, *right) + "\".", right->range);
 			return {};
 		}
 		if (!source.resolved || !source.type.known()) return {};
-		if (source.type.kind != TypeKind::Variant && !workspace.is_assignable(target, source.type) && !workspace.is_potential_downcast(target, source.type)) {
+		if ((!source.hard_type || source.type.kind == TypeKind::Variant) && target.kind != TypeKind::Variant)
+			warn("unsafe-cast", "Expression has an uncertain type and cannot be guaranteed to match the cast.", node.range);
+		if (source.hard_type && source.type.kind != TypeKind::Variant && target.kind != TypeKind::Enum && !workspace.is_assignable(target, source.type) && !workspace.is_potential_downcast(target, source.type)) {
 			add("invalid-cast", "Cannot cast \"" + source.type.display() + "\" to \"" + target.display() + "\".", node.range);
 			return {};
 		}
+		if (target.kind == TypeKind::Enum) if (auto number = std::get_if<int64_t>(&source.reduced); number && !enum_has_value(target, *number))
+			warn("int-as-enum-without-match", "Integer does not match any value in the target enum.", node.range);
 		target.instance = true;
 		Value result{target, {}, true, false};
 		result.constant = source.constant;
@@ -778,6 +1047,8 @@ private:
 
 	Value call_result(const Value &callee, const std::vector<Value> &arguments, ResolvedType type) const {
 		Value result{std::move(type), {}, true, false};
+		result.coroutine = callee.coroutine;
+		result.explicit_return_type = callee.explicit_return_type;
 		result.suppress_invalid_constant = std::any_of(arguments.begin(), arguments.end(),
 			[](const Value &argument) { return argument.suppress_invalid_constant; });
 		if (combined_constant_state(arguments) != ConstantState::Constant) return result;
@@ -806,6 +1077,19 @@ private:
 		std::vector<Value> values;
 		for (auto *node : nodes) values.push_back(require_value(evaluate(*node), node->range));
 		if (!callee.resolved || std::any_of(values.begin(), values.end(), [](const Value &value) { return !value.resolved; })) return {};
+		if (!values.empty() && values.front().hard_type && values.front().type.kind != TypeKind::Variant) {
+			auto type = values.front().type.name;
+			if (callee.type.symbol_id == "utility:floor" && type != "int" && type != "float" && !type.starts_with("Vector")) add("argument-type", "floor() requires a numeric or vector argument.", range);
+			if (callee.type.symbol_id == "builtin:len" && type != "Array" && type != "Dictionary" && type != "String" && type != "StringName" && !type.starts_with("Packed")) add("argument-type", "Value cannot provide a length.", range);
+		}
+		if (callee.type.symbol_id == "intrinsic:assert" && !values.empty() && values.front().constant == ConstantState::Constant) {
+			std::optional<bool> truth;
+			if (auto value = std::get_if<bool>(&values.front().reduced)) truth = *value;
+			else if (auto value = std::get_if<int64_t>(&values.front().reduced)) truth = *value != 0;
+			else if (auto value = std::get_if<double>(&values.front().reduced)) truth = *value != 0;
+			else if (auto value = std::get_if<std::string>(&values.front().reduced)) truth = !value->empty();
+			if (truth && (*truth || argument_nodes(arguments).front()->kind != "false")) warn(*truth ? "assert-always-true" : "assert-always-false", "Assertion condition is constant.", range);
+		}
 		if (!callee.callable && callee.type.kind == TypeKind::Variant) return {{TypeKind::Variant, "Variant"}, {}, true, false};
 		if (!callee.callable) {
 			if (callee.type.kind != TypeKind::Variant && callee.type.known()) {
@@ -832,13 +1116,19 @@ private:
 			bool compatible = true;
 			for (size_t index = 0; index < values.size() && index < signature->arguments.size(); ++index) {
 				auto expected = workspace.type_from_name(signature->arguments[index].type, signature_context);
-				if (expected.known() && values[index].type.known() &&
+				if (expected.known() && values[index].type.known() && values[index].hard_type &&
 					(!workspace.is_assignable(expected, values[index].type) || (values[index].array_literal && !compatible_value(expected, values[index])))) {
 					compatible = false;
 					break;
 				}
 			}
 			if (compatible) {
+				for (size_t index = 0; index < values.size() && index < signature->arguments.size(); ++index) {
+					auto expected = workspace.type_from_name(signature->arguments[index].type, signature_context);
+					if (callee.type.symbol_id != "intrinsic:range" && expected.known() && !(expected.kind == TypeKind::Variant && signature->arguments[index].hard_type) && (!values[index].hard_type || (values[index].type.kind == TypeKind::Variant && values[index].constant != ConstantState::Constant)))
+						warn("unsafe-call-argument", "Argument requires a more specific type.", nodes[index]->range);
+					if (callee.type.symbol_id != "intrinsic:range" && !callee.type.symbol_id.starts_with("builtin:") && callee.type.kind != TypeKind::Builtin) conversion_warnings(expected, values[index], nodes[index]->range);
+				}
 				auto result_type = workspace.type_from_name(signature->return_type, signature_context);
 				// An unavailable return type stays unknown rather than becoming dynamic.
 				return call_result(callee, values, std::move(result_type));
@@ -921,7 +1211,19 @@ private:
 		auto op = operation(node);
 		if (node.kind == "augmented_assignment" && op.ends_with('=')) op.pop_back();
 		if (!left_value.resolved || !right_value.resolved || !left_value.type.known() || !right_value.type.known()) return {};
+		if ((op == "is" || op == "is not") && left_value.hard_type && left_value.type.kind != TypeKind::Variant &&
+				right_value.type.kind != TypeKind::Variant && !workspace.is_assignable(left_value.type, right_value.type) &&
+				!workspace.is_assignable(right_value.type, left_value.type))
+			add("incompatible-type-test", "Expression cannot have the tested type.", node.range);
+		if ((op == "is" || op == "is not") && left_value.hard_type && left_value.type.kind == TypeKind::Builtin &&
+				right_value.type.kind == TypeKind::Builtin && left_value.type.name != right_value.type.name &&
+				workspace.is_assignable(left_value.type, right_value.type))
+			add("incompatible-type-test", "Expression cannot have the tested type.", node.range);
+		if (op == "/" && node.kind != "augmented_assignment" && (left_value.type.name == "int" || left_value.type.kind == TypeKind::Enum) &&
+				(right_value.type.name == "int" || right_value.type.kind == TypeKind::Enum))
+			warn("integer-division", "Integer division. Decimal part will be discarded.", node.range);
 		auto finish = [&](Value result) {
+			result.hard_type = (left_value.hard_type && right_value.hard_type && left_value.type.kind != TypeKind::Variant && right_value.type.kind != TypeKind::Variant) || (op == "%" && result.type.name == "String");
 			result.constant = combined_constant_state({left_value, right_value});
 			result.suppress_invalid_constant = left_value.suppress_invalid_constant || right_value.suppress_invalid_constant;
 			if (result.constant != ConstantState::Constant) return result;
@@ -935,7 +1237,9 @@ private:
 			}
 			if (auto left = std::get_if<int64_t>(&left_value.reduced)) {
 				if (auto right = std::get_if<int64_t>(&right_value.reduced)) {
-					if (op == "+") result.reduced = *left + *right;
+					if (op == "==") result.reduced = *left == *right;
+					else if (op == "!=") result.reduced = *left != *right;
+					else if (op == "+") result.reduced = *left + *right;
 					else if (op == "-") result.reduced = *left - *right;
 					else if (op == "*") result.reduced = *left * *right;
 					else if (op == "/" && *right) result.reduced = *left / *right;
@@ -1003,10 +1307,14 @@ private:
 				if (auto *arguments = field(part, "arguments")) {
 					for (const auto &child : arguments->children) require_value(evaluate(child), child.range);
 				}
+				auto indexed = current;
 				if (current.type.name == "Array" && !current.type.arguments.empty()) {
 					auto element = current.type.arguments.front();
 					current = {element, {}, true, false};
 				} else current = {{TypeKind::Variant, "Variant"}, {}, true, false};
+				current.native_property_copy = indexed.native_property_copy;
+				current.temporary_native_property = indexed.native_property_copy || indexed.temporary_native_property;
+				current.immutable = indexed.immutable;
 			}
 		}
 		return current;
@@ -1083,7 +1391,7 @@ private:
 					}
 					frame.stage = 2;
 					if (right && !frame.repair_suffix && (op == "is" || op == "is not"))
-						result = {workspace.type_from_name(text(document, *right), current_class), {}, true, false};
+						result = constant_value(workspace.type_from_name(text(document, *right), current_class));
 					else if (right) {
 						pending.push_back({right, false, false, std::move(frame.suffix), frame.repair_suffix, 0, {}});
 						continue;
@@ -1145,7 +1453,12 @@ private:
 			string_literal_value(text(document, node)).value_or(std::string{}));
 		if (node.kind == "true" || node.kind == "false") return constant_value({TypeKind::Builtin, "bool"}, node.kind == "true");
 		if (node.kind == "null") return constant_value({TypeKind::Variant, "Variant"});
-		if (node.kind == "get_node") return {{TypeKind::Variant, "Variant"}, {}, true, false};
+		if (node.kind == "get_node") {
+			if (static_context) add("static-get-node", "Cannot use get_node shorthand in a static function.", node.range);
+			if (current_class && !workspace.is_assignable({TypeKind::NativeClass, "Node", "native:Node"}, {TypeKind::ScriptClass, current_class->symbol.name, current_class->symbol.id}))
+				add("non-node-get-node", "Cannot use get_node shorthand on a class that is not a Node.", node.range);
+			return {{TypeKind::NativeClass, "Node", "native:Node"}, {}, true, false};
+		}
 		if (node.kind == "array") {
 			Value result{{TypeKind::Builtin, "Array"}, {}, true, false};
 			result.array_literal = true;
@@ -1157,8 +1470,31 @@ private:
 		}
 		if (node.kind == "dictionary") {
 			std::vector<Value> values;
-			for (const auto &child : node.children) values.push_back(evaluate(child));
+			std::vector<ReducedValue> keys;
+			std::optional<bool> lua_style;
+			for (const auto &child : node.children) {
+				if (child.kind == "comment") continue;
+				if (child.kind == "pair") {
+					auto *key = field(child, "left"), *value = field(child, "value");
+					Value key_value;
+					if (key) {
+						auto separator = value ? std::string_view(document.source()).substr(key->end_byte, value->start_byte - key->end_byte) : std::string_view{};
+						bool lua = separator.find('=') != std::string_view::npos;
+						if (lua_style && *lua_style != lua) add("dictionary-style", "Mixing dictionary styles is not allowed.", key->range);
+						lua_style = lua;
+						key_value = separator.find('=') != std::string_view::npos && key->kind == "identifier" ?
+							constant_value({TypeKind::Builtin, "String"}, text(document, *key)) : require_value(evaluate(*key), key->range);
+						if (key_value.reduced.index() != 0 && std::find(keys.begin(), keys.end(), key_value.reduced) != keys.end())
+							add("duplicate-key", "Key was already used in this dictionary.", key->range);
+						keys.push_back(key_value.reduced);
+					}
+					values.push_back(key_value);
+					if (value) values.push_back(require_value(evaluate(*value), value->range));
+				} else values.push_back(evaluate(child));
+			}
 			Value result{{TypeKind::Builtin, "Dictionary"}, {}, true, false};
+			result.dictionary_literal = true;
+			result.elements = values;
 			result.constant = combined_constant_state(values);
 			result.suppress_invalid_constant = std::any_of(values.begin(), values.end(),
 				[](const Value &value) { return value.suppress_invalid_constant; });
@@ -1177,18 +1513,28 @@ private:
 			return evaluate_operators(node, call_target, allow_pseudo_type);
 		if (node.kind == "await_expression") {
 			if (node.children.empty()) return {};
-			auto operand = require_value(evaluate(node.children.front()), node.children.front().range);
+			auto operand = evaluate(node.children.front());
+			if ((!operand.coroutine || !is_call(node.children.front())) && operand.type.kind != TypeKind::Signal &&
+				((operand.hard_type && operand.type.kind != TypeKind::Variant) || operand.constant == ConstantState::Constant))
+				warn("redundant-await", "Await is unnecessary because the expression is not a coroutine or signal.", node.range);
+			operand.coroutine = false;
 			if (operand.type.kind != TypeKind::Signal) return operand;
-			return {awaited_type(operand.type), {}, operand.resolved, false};
+			auto result = Value{awaited_type(operand.type), {}, operand.resolved, false};
+			result.hard_type = !operand.type.signal_arguments.empty();
+			return result;
 		}
 		if (node.kind == "conditional_expression") {
 			auto condition = field(node, "condition") ? require_value(evaluate(*field(node, "condition")), field(node, "condition")->range) : Value{};
-			auto left = field(node, "left") ? require_value(evaluate(*field(node, "left")), field(node, "left")->range) : Value{};
-			auto right = field(node, "right") ? require_value(evaluate(*field(node, "right")), field(node, "right")->range) : Value{};
+			auto left = field(node, "left") ? evaluate(*field(node, "left")) : Value{};
+			auto right = field(node, "right") ? evaluate(*field(node, "right")) : Value{};
 			auto aligned = left.type.known() && right.type.known() && left.type.kind == right.type.kind &&
 				left.type.name == right.type.name && left.type.instance == right.type.instance &&
 				(left.type.symbol_id.empty() || right.type.symbol_id.empty() || left.type.symbol_id == right.type.symbol_id);
 			Value result = aligned ? left : Value{{TypeKind::Variant, "Variant"}, {}, true, false};
+			result.hard_type = left.hard_type && right.hard_type;
+			if (left.type.known() && right.type.known() && left.type.kind != TypeKind::Variant && right.type.kind != TypeKind::Variant &&
+				!workspace.is_assignable(left.type, right.type) && !workspace.is_assignable(right.type, left.type))
+				warn("incompatible-ternary", "Values of the ternary expression have incompatible types.", node.range);
 			result.constant = combined_constant_state({condition, left, right});
 			result.suppress_invalid_constant = condition.suppress_invalid_constant ||
 				left.suppress_invalid_constant || right.suppress_invalid_constant;
@@ -1198,14 +1544,26 @@ private:
 			auto left = field(node, "left"), right = field(node, "right");
 			Value target;
 			if (left) {
-				if (left->kind == "identifier") target = resolve_name(text(document, *left), left->range.start, false, left->range, node.kind == "augmented_assignment");
+				if (left->kind == "identifier") target = resolve_name(text(document, *left), left->range.start, false, left->range, false);
 				else target = evaluate(*left);
-				if (target.binding) target.binding->written = true;
+				if (target.binding) {
+					if (target.binding->function_depth < functions.size())
+						warn("confusable-capture-reassignment", "Reassigning a captured value does not change the outer variable.", left->range);
+					if (node.kind == "augmented_assignment" && !target.binding->assigned) {
+						std::erase_if(diagnostics, [&](const Diagnostic &d) { return d.code == "unassigned-variable" && d.range.start == left->range.start; });
+						warn("unassigned-variable-op-assign", "Variable is used in an assignment operator before being assigned.", left->range);
+					}
+					target.binding->written = true;
+					target.binding->assigned = true;
+				}
+				if (target.temporary_native_property && workspace.target_version_ >= GodotVersion{4, 7, 0}) warn("confusable-temporary-modification", "This modifies a temporary copy of a native property.", left->range);
+				if (target.immutable && (target.hard_type || target.type.kind == TypeKind::Callable)) add("constant-assignment", "Cannot assign a new value to a constant.", left->range);
 			}
 			auto value = right ? require_value(evaluate(*right), right->range) : Value{};
 			if (node.kind == "augmented_assignment") value = binary_result(node, target, std::move(value));
 			bool indexed = left && (left->kind == "subscript" || (left->kind == "attribute" && !left->children.empty() && left->children.back().kind == "attribute_subscript"));
-			if (right && !check_array(target.type, value, *right) && !compatible_value(target.type, value)) {
+			if (right && target.hard_type) conversion_warnings(target.type, value, node.range);
+			if (right && target.hard_type && !check_array(target.type, value, *right) && !compatible_value(target.type, value)) {
 				add("type-mismatch", indexed ? "Assigned value is incompatible with the array element type." :
 					"Cannot assign a value of type \"" + value.type.display() + "\" to \"" + target.type.display() + "\".", right->range);
 			}
@@ -1214,7 +1572,12 @@ private:
 		if (node.kind == "subscript") {
 			auto base = node.children.empty() ? Value{} : evaluate(node.children.front(), false, true);
 			std::vector<Value> parts{base};
-			if (auto *arguments = field(node, "arguments")) for (const auto &child : arguments->children) parts.push_back(require_value(evaluate(child), child.range));
+			if (auto *arguments = field(node, "arguments")) for (const auto &child : arguments->children) {
+				auto index = require_value(evaluate(child), child.range);
+				if (base.type.name == "Array" && index.type.known() && index.type.kind != TypeKind::Variant && index.type.name != "int" && index.type.name != "float" && index.type.kind != TypeKind::Enum)
+					add("invalid-index", "Array indices must be integers.", child.range);
+				parts.push_back(index);
+			}
 			Value result;
 			if (base.type.kind == TypeKind::Builtin && base.type.name == "Array" && !base.type.arguments.empty()) {
 				result = {base.type.arguments.front(), {}, true, false};
@@ -1224,6 +1587,16 @@ private:
 				result = {{TypeKind::Variant, "Variant"}, {}, true, false};
 			}
 			result.constant = combined_constant_state(parts);
+			result.immutable = base.immutable;
+			result.native_property_copy = base.native_property_copy;
+			result.temporary_native_property = base.native_property_copy || base.temporary_native_property;
+			if (base.array_literal && parts.size() == 2) {
+				if (auto index = std::get_if<int64_t>(&parts[1].reduced); index && *index >= 0 && static_cast<size_t>(*index) < base.elements.size()) {
+					auto element = base.elements[*index];
+					element.immutable = base.immutable;
+					return element;
+				}
+			}
 			return result;
 		}
 		if (node.kind == "call") {
@@ -1234,6 +1607,12 @@ private:
 				return preload_value(field(node, "arguments"), node.range);
 			}
 			auto callee = callee_node ? evaluate(*callee_node, callee_node->kind == "identifier", true) : Value{};
+			if (callee_node && text(document, *callee_node).starts_with("super") && current_class) {
+				if (auto *base = workspace.find_class(current_class->base_class_id)) {
+					auto name = text(document, *callee_node) == "super" ? current_function : text(document, *callee_node).substr(6);
+					if (auto *method = workspace.find_member(*base, name); method && method->is_abstract) add("abstract-call", "Cannot call an abstract superclass implementation.", node.range);
+				}
+			}
 			auto result = call_value(std::move(callee), field(node, "arguments"), node.range);
 			if (callee_node && callee_node->kind == "identifier" && text(document, *callee_node) == "load") {
 				auto nodes = argument_nodes(field(node, "arguments"));
@@ -1255,6 +1634,8 @@ private:
 				else if (auto *record = workspace.find_class(current_class->base_class_id)) base = {{TypeKind::ScriptClass,
 					record->symbol.name, record->symbol.id, true}, {}, true, false};
 				callee = member_value(base, text(document, *identifier), identifier->range, MemberAccessKind::Method);
+				if (auto *record = workspace.find_class(current_class->base_class_id))
+					if (auto *method = workspace.find_member(*record, text(document, *identifier)); method && method->is_abstract) add("abstract-call", "Cannot call an abstract superclass implementation.", node.range);
 			}
 			return call_value(std::move(callee), field(node, "arguments"), node.range);
 		}
@@ -1294,7 +1675,14 @@ private:
 		for (const auto &parameter : parameters->children) {
 			auto *identifier = first_identifier(parameter);
 			if (!identifier) continue;
-			if (auto *value = field(parameter, "value")) require_value(evaluate(*value), value->range);
+			if (auto *value = field(parameter, "value")) {
+				auto initial = require_value(evaluate(*value), value->range);
+				if (auto *type = field(parameter, "type"); type && inferred_annotation(text(document, *type)) && initial.resolved && !initial.hard_type)
+					add("inference-failed", "Cannot infer parameter type from a weak value.", parameter.range);
+			}
+			if (parameter.kind == "variadic_parameter") {
+				if (auto *type = field(parameter, "type"); type && text(document, *type) != "Array") add("variadic-type", "The rest parameter type must be Array.", parameter.range);
+			}
 			ResolvedType type{TypeKind::Variant, "Variant"};
 			if (function) for (const auto &child : function->children) {
 				if (child.is_parameter && child.name == text(document, *identifier)) {
@@ -1321,20 +1709,34 @@ private:
 				}
 			}
 			declare(*identifier, {type, {}, true, false}, "unused-parameter");
+			if (auto &binding = scopes.back()[text(document, *identifier)]; binding.type.kind == TypeKind::Variant && field(parameter, "value")) {
+				auto initial = evaluate(*field(parameter, "value"));
+				if (!field(parameter, "type") && initial.type.kind != TypeKind::Variant) { binding.type = initial.type; binding.hard_type = false; }
+			}
 		}
 	}
 
 	void analyze_function(const SyntaxNode &node) {
 		auto *saved_class = current_class;
+		auto saved_static = static_context;
+		auto saved_function = current_function;
 		current_class = document.class_at(node.range.start);
 		auto *function = function_symbol(node);
+		static_context = function && function->is_static;
+		current_function = function ? function->name : "";
 		auto *body = field(node, "body");
-		if (!body) { current_class = saved_class; return; }
+		if (!body) { current_class = saved_class; static_context = saved_static; current_function = saved_function; return; }
 		scopes.emplace_back();
 		if (node.has_error || body->has_error) for (auto &frame : functions) frame.damaged = true;
 		functions.push_back({{}, node.has_error || body->has_error});
 		bind_parameters(field(node, "parameters"), function);
 		auto expected = function && !function->declared_type.empty() ? workspace.type_from_name(function->declared_type, current_class) : ResolvedType{};
+		if (function && function->declared_type.empty() && workspace.target_version_ >= GodotVersion{4, 7, 0} && current_class) {
+			if (auto *base = workspace.find_class(current_class->base_class_id)) {
+				if (auto *parent = workspace.find_member(*base, function->name); parent && !parent->declared_type.empty()) expected = workspace.type_from_name(parent->declared_type, base);
+			} else if (auto *native = workspace.native_api_.find_member(workspace.native_base(*current_class), function->name); native && native->signature)
+				expected = workspace.type_from_name(native->signature->return_type, current_class);
+		}
 		analyze_block(*body, expected);
 		if (function && !body->has_error && expected.known() && expected.kind != TypeKind::Void && !always_returns(*body)) {
 			add("missing-return-path", "Not all code paths return a value of type \"" + expected.display() + "\".", function->selection_range);
@@ -1342,6 +1744,8 @@ private:
 		finish_function();
 		scopes.pop_back();
 		current_class = saved_class;
+		static_context = saved_static;
+		current_function = saved_function;
 	}
 
 	void analyze_lambda(const SyntaxNode &node) {
@@ -1361,13 +1765,18 @@ private:
 		scopes.pop_back();
 	}
 
-	void analyze_accessor(const SyntaxNode &node, const ResolvedType &expected) {
+	void analyze_accessor(const SyntaxNode &node, const ResolvedType &expected, const ResolvedType &property_type = {}) {
 		auto *body = field(node, "body");
 		if (!body) return;
 		scopes.emplace_back();
 		if (node.has_error || body->has_error) for (auto &frame : functions) frame.damaged = true;
 		functions.push_back({{}, node.has_error || body->has_error});
 		bind_parameters(child_kind(node, "parameters"), nullptr);
+		if (node.kind == "set_body") for (auto &[name, value] : scopes.back()) {
+			(void)name;
+			if (property_type.known()) value.type = property_type;
+			if (value.binding) value.binding->read = true;
+		}
 		analyze_block(*body, expected);
 		if (!body->has_error && expected.known() && expected.kind != TypeKind::Void && !always_returns(*body)) {
 			add("missing-return-path", "Not all accessor code paths return a value of type \"" + expected.display() + "\".", node.range);
@@ -1386,31 +1795,100 @@ private:
 			if (inferred_annotation(declared)) {
 				type = initializer.type;
 			} else {
-				type = workspace.type_from_name(declared, current_class);
+				type = resolve_type_name(declared);
 			}
 		} else if (node.kind == "const_statement" && initializer.type.known()) {
 			type = initializer.type;
+		} else if (initializer.type.known()) {
+			type = initializer.type;
 		}
+		if (node.kind == "const_statement" && type.name == "GDScript" && initializer.type.kind == TypeKind::ScriptClass) type = initializer.type;
 		Value binding{type, {}, type.known(), false};
+		binding.hard_type = field(node, "type") || node.kind == "const_statement" || type.kind == TypeKind::Callable || type.kind == TypeKind::Signal;
+		binding.callable = initializer.callable;
+		binding.signatures = initializer.signatures;
+		binding.coroutine = initializer.coroutine;
+		binding.callable_context_id = initializer.callable_context_id;
 		if (node.kind == "const_statement") {
+			binding.immutable = true;
 			binding.constant = initializer.constant;
 			binding.reduced = initializer.reduced;
 			binding.elements = initializer.elements;
 			binding.array_literal = initializer.array_literal;
+			binding.dictionary_literal = initializer.dictionary_literal;
+			binding.enum_namespace = initializer.enum_namespace;
 			binding.suppress_invalid_constant = initializer.suppress_invalid_constant;
 		} else {
 			binding.constant = ConstantState::Runtime;
 		}
 		declare(*name_node, std::move(binding), node.kind == "const_statement" ? "unused-local-constant" : "unused-variable");
+		if (auto &bound = scopes.back()[text(document, *name_node)]; bound.binding) {
+			bound.binding->assigned = field(node, "value") != nullptr;
+			bound.binding->default_initialized = field(node, "type") && type.kind != TypeKind::Variant;
+		}
+	}
+
+	ResolvedType resolve_type_name(std::string name) {
+		auto dot = name.find('.');
+		auto root = name.substr(0, dot);
+		for (auto scope = scopes.rbegin(); scope != scopes.rend(); ++scope) if (auto found = scope->find(root); found != scope->end() && found->second.immutable) {
+			auto value = found->second;
+			if (value.binding) value.binding->read = true;
+			while (dot != std::string::npos) {
+				auto next = name.find('.', dot + 1);
+				value = member_value(value, name.substr(dot + 1, next - dot - 1), {});
+				dot = next;
+			}
+			if (value.type.kind == TypeKind::ScriptClass || value.type.kind == TypeKind::NativeClass) value.type.instance = true;
+			if (value.type.kind == TypeKind::Enum && !value.enum_namespace) return ResolvedType::unknown(name);
+			return value.type;
+		}
+		return workspace.type_from_name(std::move(name), current_class);
+	}
+
+	bool enum_has_value(const ResolvedType &type, int64_t number) const {
+		for (const auto &[id, record] : workspace.classes_) for (const auto &member : record->members) {
+			(void)id;
+			if (member.kind != SymbolKind::Enum || member.id != type.symbol_id) continue;
+			for (const auto &value : member.children) {
+				auto integer = integer_literal_value(value.initializer);
+				if (!integer || *integer == number) return true;
+			}
+			return false;
+		}
+		return true;
+	}
+
+	void conversion_warnings(const ResolvedType &expected, const Value &value, Range range) {
+		if (expected.name == "int" && value.type.name == "float")
+			warn("narrowing-conversion", "Narrowing conversion from float to int.", range);
+		if (expected.kind == TypeKind::Enum && value.type.kind == TypeKind::Builtin && value.type.name == "int")
+			warn("int-as-enum-without-cast", "Integer used as enum without an explicit cast.", range);
 	}
 
 	void check_declared_assignment(const SyntaxNode &node, const Value &initializer) {
 		auto *type_node = field(node, "type");
 		if (!type_node) return;
 		auto declared = text(document, *type_node);
-		if (declared.empty() || inferred_annotation(declared)) return;
-		auto expected = workspace.type_from_name(declared, current_class);
+		if (declared.empty()) return;
+		if (inferred_annotation(declared)) {
+			if (field(node, "value") && initializer.resolved && !initializer.hard_type)
+				add("inference-failed", "Cannot infer a static type from this value.", node.range);
+			else if (initializer.type.kind == TypeKind::Variant && initializer.constant != ConstantState::Constant)
+				warn("inference-on-variant", "The inferred variable has type Variant.", node.range);
+			return;
+		}
+		auto expected = resolve_type_name(declared);
+		if (!expected.known() && !workspace.type_from_name(declared, current_class).known()) {
+			auto root = declared.substr(0, declared.find('.'));
+			for (const auto &scope : scopes) if (scope.contains(root) && scope.at(root).immutable) {
+				add("invalid-type", "Constant does not contain a type.", node.range);
+				break;
+			}
+		}
+		if (field(node, "value")) conversion_warnings(expected, initializer, node.range);
 		if (auto value = field(node, "value"); value && check_array(expected, initializer, *value)) return;
+		if (expected.kind == TypeKind::Enum && !field(node, "value") && !enum_has_value(expected, 0)) warn("enum-variable-without-default", "Enum has no zero value; provide an initializer.", node.range);
 		if (expected.kind == TypeKind::Void) return;
 		if (!expected.known() || !initializer.type.known() || initializer.type.kind == TypeKind::Variant) return;
 		if (workspace.is_potential_downcast(expected, initializer.type)) {
@@ -1438,6 +1916,10 @@ private:
 	}
 
 	void analyze_block(const SyntaxNode &block, const ResolvedType &expected_return) {
+		pending_locals.emplace_back();
+		active_blocks.push_back(block.range);
+		for (const auto &statement : block.children) if (statement.kind == "variable_statement" || statement.kind == "const_statement")
+			if (auto *name = field(statement, "name")) pending_locals.back()[text(document, *name)] = name->range.start;
 		unsigned flow = FallsThrough;
 		bool reported = false;
 		for (const auto &statement : block.children) {
@@ -1450,6 +1932,8 @@ private:
 			analyze_statement(statement, expected_return);
 			if (flow & FallsThrough) flow = (flow & ~FallsThrough) | statement_flow(statement, document);
 		}
+		pending_locals.pop_back();
+		active_blocks.pop_back();
 	}
 
 	void analyze_scoped_body(const SyntaxNode *body, const ResolvedType &expected_return,
@@ -1497,7 +1981,16 @@ private:
 		if (node.kind == "expression_statement") {
 			if (node.has_error) return;
 			if (trim(document.text(node)) == "void") return; // Rejected by the structural parser checks.
-			for (const auto &child : node.children) evaluate(child);
+			if (node.children.size() == 1 && node.children.front().kind == "string") return;
+			for (const auto &child : node.children) {
+				auto value = evaluate(child);
+				if (value.coroutine && child.kind != "await_expression") warn("missing-await", "Coroutine call should be awaited.", child.range);
+				if (child.kind == "call" && value.type.known() && value.type.kind != TypeKind::Void && value.type.kind != TypeKind::Variant) {
+					auto *callee = first_identifier(child);
+					if (callee && (text(document, *callee) == "preload" || (value.explicit_return_type && current_class && workspace.find_member(*current_class, text(document, *callee)))))
+						warn("return-value-discarded", "The function returns a value that will be discarded.", child.range);
+				}
+			}
 			const SyntaxNode *expression = nullptr;
 			for (const auto &child : node.children) if (child.kind != "comment") { expression = &child; break; }
 			if (expression && !has_statement_effect(*expression)) {
@@ -1516,19 +2009,22 @@ private:
 			if (!expected_return.known()) { if (value_node) evaluate(*value_node); return; }
 			if (expected_return.kind == TypeKind::Void && value_node) {
 				auto value = evaluate(*value_node);
-				if (value.resolved && value.type.kind == TypeKind::Variant && is_call(*value_node))
+				if (value.resolved && value.type.kind != TypeKind::Void && is_call(*value_node) && !value.explicit_return_type) {
 					warn("unsafe-void-return", "The returned call is not guaranteed to return void.", node.range);
-				else if (value.resolved && value.type.known() && value.type.kind != TypeKind::Void)
+				} else if (value.resolved && value.type.kind == TypeKind::Variant && is_call(*value_node)) {
+					// An explicitly Variant-returning call is allowed here by Godot.
+				} else if (value.resolved && value.type.known() && value.type.kind != TypeKind::Void)
 					add("return-value-in-void", "A void function cannot return a value.", node.range);
 			} else if (expected_return.kind != TypeKind::Void && !value_node && !nullable_return_type(expected_return)) {
 				add("missing-return-value", "A value of type \"" + expected_return.display() + "\" must be returned.", node.range);
 			} else if (value_node) {
 				auto value = require_value(evaluate(*value_node), value_node->range);
+				conversion_warnings(expected_return, value, node.range);
 				if (check_array(expected_return, value, *value_node)) return;
 				auto actual = value.type;
 				if (actual.known() && actual.kind != TypeKind::Variant && workspace.is_potential_downcast(expected_return, actual)) {
 					return;
-				} else if (actual.known() && actual.kind != TypeKind::Variant && !workspace.is_assignable(expected_return, actual)) {
+				} else if (actual.known() && ((actual.kind == TypeKind::Variant && value.constant == ConstantState::Constant && !nullable_return_type(expected_return)) || (actual.kind != TypeKind::Variant && !workspace.is_assignable(expected_return, actual)))) {
 					add("return-type-mismatch", "Cannot return \"" + actual.display() + "\" from a function returning \"" +
 						expected_return.display() + "\".", value_node->range);
 				}
@@ -1545,9 +2041,32 @@ private:
 			return;
 		}
 		if (node.kind == "for_statement") {
-			if (auto *right = field(node, "right")) evaluate(*right);
+			auto *right = field(node, "right");
+			auto iterable = right ? evaluate(*right) : Value{};
 			auto *left = field(node, "left");
 			Value binding{{TypeKind::Variant, "Variant"}, {}, true, false};
+			binding.hard_type = iterable.hard_type;
+			if (iterable.type.name == "bool") add("not-iterable", "Unable to iterate on value of type bool.", node.range);
+			else if (iterable.type.name == "int" || iterable.type.name == "float" || iterable.type.name == "String") binding.type = iterable.type;
+			else if (iterable.type.kind == TypeKind::Enum && !iterable.type.symbol_id.ends_with("::<anonymous>")) binding.type = {TypeKind::Builtin, "int"};
+			else if (iterable.type.kind == TypeKind::Enum) binding.type = {TypeKind::Builtin, "int"};
+			else if (!iterable.type.arguments.empty()) binding.type = iterable.type.arguments.front();
+			else if (iterable.type.kind == TypeKind::ScriptClass) {
+				if (auto *record = workspace.find_class(iterable.type.symbol_id)) if (auto *method = workspace.find_member(*record, "_iter_get"))
+					binding.type = workspace.type_from_name(script_signature(*method).return_type, record);
+			}
+			if (right && right->kind == "call") if (auto *callee = first_identifier(*right); callee && text(document, *callee) == "range") binding.type = {TypeKind::Builtin, "int"};
+			if (auto *type = field(node, "type")) {
+				auto expected = resolve_type_name(text(document, *type));
+				if (binding.type.kind != TypeKind::Variant && !workspace.is_assignable(expected, binding.type) && !workspace.is_potential_downcast(expected, binding.type))
+					add("iteration-type", "Iterator value is incompatible with the specified type.", node.range);
+				if (iterable.array_literal) for (const auto &element : iterable.elements)
+					if (!compatible_value(expected, element)) { add("iteration-type", "Array element is incompatible with the iterator type.", node.range); break; }
+				if (iterable.type.name == "Dictionary" && right) for (const auto &pair : right->children) if (auto *key = field(pair, "left"))
+					if (!compatible_value(expected, text(document, pair).find('=') != std::string::npos && key->kind == "identifier" ? constant_value({TypeKind::Builtin, "String"}, text(document, *key)) : evaluate(*key))) { add("iteration-type", "Dictionary key is incompatible with the iterator type.", node.range); break; }
+				binding.type = expected;
+				binding.hard_type = true;
+			}
 			analyze_scoped_body(field(node, "body"), expected_return,
 				left ? std::optional(std::pair{text(document, *left), binding}) : std::nullopt);
 			return;
@@ -1569,13 +2088,29 @@ private:
 				scopes.emplace_back();
 				std::function<void(const SyntaxNode &)> bind_patterns = [&](const SyntaxNode &pattern) {
 					if (pattern.kind == "pattern_binding") {
-						if (auto *identifier = first_identifier(pattern)) scopes.back()[text(document, *identifier)] =
-							{{TypeKind::Variant, "Variant"}, {}, true, false};
+						if (auto *identifier = first_identifier(pattern)) declare(*identifier, {{TypeKind::Variant, "Variant"}, {}, true, false}, "unused-variable");
 						return;
 					}
 					for (const auto &child : pattern.children) bind_patterns(child);
 				};
 				bind_patterns(section);
+				for (const auto &pattern : section.children) if (pattern.field != "body" && pattern.kind != "pattern_guard") {
+					std::function<void(const SyntaxNode &)> inspect = [&](const SyntaxNode &part) {
+						if (part.kind == "pattern_binding" || part.kind == "comment" || text(document, part) == "_") return;
+						if (part.kind == "identifier" || part.kind == "attribute") { evaluate(part); return; }
+						if (part.kind == "subscript" || part.kind == "call" || part.kind == "binary_operator") {
+							auto value = evaluate(part);
+							if (value.constant != ConstantState::Constant) {
+								auto range = part.range;
+								if (part.kind == "subscript") { range.start = range.end = document.syntax_root().range.end; ++range.start.line; ++range.end.line; }
+								add("invalid-match-pattern", "Match pattern must be a constant expression, identifier, or attribute access.", range);
+							}
+							return;
+						}
+						for (const auto &child : part.children) inspect(child);
+					};
+					inspect(pattern);
+				}
 				if (auto *guard = child_kind(section, "pattern_guard")) for (const auto &child : guard->children) evaluate(child);
 				if (auto *body = field(section, "body")) analyze_block(*body, expected_return);
 				scopes.pop_back();
@@ -1593,6 +2128,96 @@ private:
 		return statement_flow(node, document) == Returns;
 	}
 
+	bool subtype(const ResolvedType &target, const ResolvedType &source) const {
+		if (target.kind == TypeKind::Variant) return true;
+		if (source.kind == TypeKind::Variant) return false;
+		if (target.kind == TypeKind::Builtin || source.kind == TypeKind::Builtin)
+			return target.kind == source.kind && target.display() == source.display();
+		return workspace.is_assignable(target, source);
+	}
+
+	void validate_classes() {
+		for (const auto &record : document.classes()) {
+			auto *base = workspace.find_class(record.base_class_id);
+			if (workspace.native_api_.is_builtin_class(record.symbol.name)) add("builtin-shadow", "Class hides a built-in type.", record.symbol.selection_range);
+			if (record.base_class_id.starts_with("native:") && workspace.native_api_.singleton_type(record.base_class_id.substr(7)))
+				{
+					auto range = record.symbol.selection_range;
+					if (record.symbol.id == document.resource_path()) for (const auto &node : document.syntax_root().children) if (node.kind == "extends_statement") range = node.range;
+					add("singleton-inheritance", "Cannot inherit from an engine singleton.", range);
+				}
+			if (base && !document.classes().front().symbol.is_tool) {
+				if (auto *base_document = workspace.find_document(base->symbol.uri); base_document && base_document->classes().front().symbol.is_tool)
+					warn("missing-tool", "The base script is a tool but this script is not.", record.symbol.range);
+			}
+			if (!record.symbol.is_abstract && base) {
+				for (const auto *method : workspace.all_members(*base)) {
+					if (!method->is_abstract) continue;
+					auto *implementation = workspace.find_member(record, method->name);
+					if (!implementation || implementation->is_abstract) {
+						add("unimplemented-abstract", "Class must implement inherited abstract methods or be marked abstract.", record.symbol.selection_range);
+						break;
+					}
+				}
+			}
+			for (const auto &member : record.members) {
+				if (member.kind == SymbolKind::Variable && (workspace.native_api_.find_utility_function(member.name) || find_gdscript_builtin_function(member.name)))
+					warn("shadowed-global-identifier", "Class variable shadows a global function.", member.selection_range);
+				if (member.kind == SymbolKind::Variable && member.name.starts_with('_') && !used_members.contains(member.id))
+					warn("unused-private-class-variable", "Private class variable is declared but never used.", member.selection_range);
+				if (member.kind == SymbolKind::Event && !used_members.contains(member.id)) {
+					bool named_use = false;
+					walk_syntax(document.syntax_root(), [&](const SyntaxNode &node) {
+						if (node.kind != "call" && node.kind != "attribute_call") return true;
+						auto *arguments = field(node, "arguments");
+						if (!arguments || arguments->children.empty()) return true;
+						auto *name = first_identifier(node);
+						if (!name) return true;
+						auto function = text(document, *name);
+						size_t index = function == "Signal" ? 1 : 0;
+						if (function != "Signal" && function != "emit_signal" && function != "connect" && function != "disconnect") return true;
+						if (index < arguments->children.size()) {
+							auto value = string_literal_value(text(document, arguments->children[index]));
+							if (value && *value == member.name) named_use = true;
+						}
+						return true;
+					});
+					if (!named_use) warn("unused-signal", "Signal is declared but never explicitly used.", member.selection_range);
+				}
+				if (workspace.native_api_.is_builtin_class(member.name)) add("builtin-shadow", "Member hides a built-in type.", member.selection_range);
+				if (base && member.kind != SymbolKind::Method && workspace.find_member(*base, member.name))
+					add("inherited-member-conflict", "Member already exists in a parent class.", member.selection_range);
+				if (member.kind == SymbolKind::Variable && workspace.native_api_.find_member(workspace.native_base(record), member.name))
+					add("native-member-conflict", "Member already exists in a native base class.", member.selection_range);
+				if (member.kind != SymbolKind::Method) continue;
+				const Symbol *parent = base ? workspace.find_member(*base, member.name) : nullptr;
+				const NativeMember *native = parent ? nullptr : workspace.native_api_.find_member(workspace.native_base(record), member.name);
+				if (!parent && (!native || native->kind != SymbolKind::Method)) continue;
+				if (native && !native->is_virtual) {
+					warn("native-method-override", "Method overrides a native method that is not virtual.", member.selection_range);
+					continue;
+				}
+				auto inherited = parent ? script_signature(*parent) : native->signature.value_or(CallableSignature{});
+				auto implementation = script_signature(member);
+				auto *parent_context = parent ? workspace.find_class(workspace.symbol_owners_.at(parent->id)) : &record;
+				size_t required = 0, inherited_required = 0;
+				for (const auto &arg : implementation.arguments) required += !arg.has_default;
+				for (const auto &arg : inherited.arguments) inherited_required += !arg.has_default;
+				bool compatible = required <= inherited_required &&
+					(implementation.is_vararg || implementation.arguments.size() >= inherited.arguments.size()) &&
+					(!inherited.is_vararg || implementation.is_vararg);
+				for (size_t i = 0; i < inherited.arguments.size() && i < implementation.arguments.size(); ++i)
+					compatible &= subtype(workspace.type_from_name(implementation.arguments[i].type, &record),
+						workspace.type_from_name(inherited.arguments[i].type, parent_context));
+				if (!member.declared_type.empty())
+					compatible &= subtype(workspace.type_from_name(inherited.return_type, parent_context), workspace.type_from_name(implementation.return_type, &record));
+				if (!compatible) add("override-signature", "Function signature does not match the parent.", member.selection_range);
+				if (parent && parent->is_static != member.is_static)
+					add("override-static", "Static and instance methods cannot override one another.", member.selection_range);
+			}
+		}
+	}
+
 	void analyze_class_container(const SyntaxNode &container) {
 		for (const auto &node : container.children) {
 			if (node.kind == "function_definition" || node.kind == "constructor_definition") analyze_function(node);
@@ -1603,21 +2228,47 @@ private:
 				if (node.has_error) continue;
 				if (node.kind == "const_statement") continue; // Resolved by the member-constant prepass.
 				auto *saved = current_class;
+				auto saved_static = static_context;
+				static_context = child_kind(node, "static_keyword") != nullptr;
 				current_class = document.class_at(node.range.start);
 				Value initializer;
 				if (auto *value = field(node, "value")) initializer = require_value(evaluate(*value), value->range);
 				check_declared_assignment(node, initializer);
-				ResolvedType property_type;
-				if (auto *type_node = field(node, "type"); type_node && !inferred_annotation(text(document, *type_node))) {
-					property_type = workspace.type_from_name(text(document, *type_node), current_class);
+				auto annotation_text = child_kind(node, "annotations") ? text(document, *child_kind(node, "annotations")) : "";
+				bool onready = annotation_text.find("@onready") != std::string::npos;
+				if (onready && annotation_text.find("@export") != std::string::npos) warn("onready-with-export", "Exported variables should not use onready.", node.range);
+				if (!onready) if (auto *value = field(node, "value")) {
+					bool uses_node = false;
+					walk_syntax(*value, [&](const SyntaxNode &part) {
+						if (part.kind == "lambda") return false;
+						if (part.kind == "get_node" || ((part.kind == "call" || part.kind == "attribute_call") && first_identifier(part) && text(document, *first_identifier(part)) == "get_node")) uses_node = true;
+						return true;
+					});
+					if (uses_node) warn("get-node-default-without-onready", "Node lookup in a default value requires onready.", node.range);
 				}
+				ResolvedType property_type;
+				if (auto *type_node = field(node, "type")) property_type = inferred_annotation(text(document, *type_node)) ? initializer.type : resolve_type_name(text(document, *type_node));
+				if (auto *accessors = field(node, "setget")) walk_syntax(*accessors, [&](const SyntaxNode &candidate) {
+					if (candidate.kind != "getter" && candidate.kind != "setter") return true;
+					auto *method = current_class ? workspace.find_member(*current_class, text(document, candidate)) : nullptr;
+					if (!method) return false;
+					auto signature = script_signature(*method);
+					ResolvedType type;
+					if (candidate.kind == "getter") {
+						std::vector<std::string> stack;
+						type = workspace.callable_return_type(*method, document, stack);
+					} else if (!signature.arguments.empty()) type = resolve_type_name(signature.arguments.front().type);
+					if (type.known() && property_type.known() && !workspace.is_assignable(property_type, type)) add("accessor-type", "Accessor type does not match the property type.", node.range);
+					return false;
+				});
 				walk_syntax(node, [&](const SyntaxNode &candidate) {
-					if (candidate.kind == "set_body") analyze_accessor(candidate, {TypeKind::Void, "void"});
+					if (candidate.kind == "set_body") analyze_accessor(candidate, {TypeKind::Void, "void"}, property_type);
 					else if (candidate.kind == "get_body") analyze_accessor(candidate, property_type);
 					else return true;
 					return false;
 				});
 				current_class = saved;
+				static_context = saved_static;
 			}
 		}
 	}

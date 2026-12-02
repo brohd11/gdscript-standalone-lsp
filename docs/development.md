@@ -51,11 +51,13 @@ pass/fail threshold.
 
 `make deps` checks out the pinned tree-sitter-gdscript dependency and applies a
 tracked compatibility patch. The patch supports Godot-valid inline `if` lambda
-bodies, fixes indentation across comment-only lines, and uses Godot 4.6's
+bodies, fixes indentation across comment-only lines and deeply nested blocks, accepts
+Godot dictionary, node-path, enum, and abstract-function syntax, and uses Godot 4.6's
 Unicode 16 identifier ranges.
 
 Generated parser artifacts and shared identifier tables are checked in, so
-normal builds do not require the tree-sitter generator.
+normal builds do not require the tree-sitter generator. The current artifacts
+were regenerated with tree-sitter CLI 0.26.3.
 
 ## Architecture
 

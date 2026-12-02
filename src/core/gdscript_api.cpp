@@ -10,6 +10,11 @@ const std::vector<GDScriptBuiltinFunction> &gdscript_builtin_functions() {
 		{"is_instance_of", "func is_instance_of(value: Variant, type: Variant) -> bool",
 			{"bool", {{"value", "Variant", false}, {"type", "Variant", false}}, false}},
 		{"len", "func len(var: Variant) -> int", {"int", {{"var", "Variant", false}}, false}},
+		{"print_debug", "func print_debug(...) -> void", {"void", {}, true}},
+		{"type_exists", "func type_exists(type: StringName) -> bool", {"bool", {{"type", "StringName", false}}, false}},
+		{"ord", "func ord(char: String) -> int", {"int", {{"char", "String", false}}, false}},
+		{"Color8", "func Color8(r8: int, g8: int, b8: int, a8: int = 255) -> Color",
+			{"Color", {{"r8", "int", false}, {"g8", "int", false}, {"b8", "int", false}, {"a8", "int", true}}, false}},
 	};
 	return functions;
 }
@@ -37,6 +42,8 @@ const std::vector<std::string_view> &gdscript_reserved_words() {
 }
 
 bool is_gdscript_reserved_identifier(std::string_view name) {
+	// These tokens have contextual meanings, but Godot accepts them in declarations.
+	if (name == "match" || name == "when" || name == "PI" || name == "TAU" || name == "INF" || name == "NAN") return false;
 	const auto &words = gdscript_reserved_words();
 	return std::find(words.begin(), words.end(), name) != words.end();
 }

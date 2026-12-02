@@ -45,6 +45,11 @@ Completion (`godot_completion.py`) removes the `➡` caret from each
 
 ## Gap files
 
+The pinned diagnostics corpora match completely: 610 cases for 4.6.3 and 496
+cases for 4.7.2. Their diagnostic gap files are empty. Exact message wording is
+still report-only, and completion maintains its separate gap files. The 4.8
+corpus remains informational and non-blocking.
+
 `gaps/<minor>.json` (diagnostics) and `gaps/<minor>-completion.json` record the
 known differences, one case per line with its failure kinds. A run fails when:
 

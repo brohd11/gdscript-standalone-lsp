@@ -574,6 +574,8 @@ std::vector<std::string> Workspace::document_topology(const Document &document) 
 		add("kind", static_cast<int>(symbol.kind));
 		add("declared", symbol.declared_type);
 		add("static", symbol.is_static);
+		add("abstract", symbol.is_abstract);
+		add("enum-owner", symbol.enum_owner);
 		add("variadic", symbol.is_variadic);
 		add("inferred", symbol.is_inferred);
 		add("malformed", symbol.malformed);
@@ -595,6 +597,8 @@ std::vector<std::string> Workspace::document_topology(const Document &document) 
 		add("class", record.symbol.id);
 		add("global", record.global_name);
 		add("extends", record.extends_text);
+		add("abstract-class", record.symbol.is_abstract);
+		add("tool-script", record.symbol.is_tool);
 		for (const auto &member : record.members) append_symbol(member, true);
 		result.push_back("end-class");
 	}
@@ -723,6 +727,7 @@ void Workspace::rebuild_registry() {
 		(void)id;
 		record->base_class_id.clear();
 		record->inheritance_error.clear();
+		record->inheritance_error_origin.clear();
 	}
 	// Base expressions may depend on constants exported by another script, and
 	// those constants may themselves be aliases. Repeat until inheritance-backed
@@ -759,7 +764,13 @@ void Workspace::rebuild_registry() {
 		auto current_id = id;
 		while (!current_id.empty() && !current_id.starts_with("native:") && classes_.contains(current_id)) {
 			if (auto repeated = positions.find(current_id); repeated != positions.end()) {
-				for (size_t index = repeated->second; index < path.size(); ++index) cyclic_classes.insert(path[index]);
+				for (size_t index = repeated->second; index < path.size(); ++index) {
+					auto origin = path[index];
+					for (size_t other = repeated->second; other < path.size(); ++other)
+						if (classes_[path[other]]->symbol.uri == classes_[origin]->symbol.uri && classes_[path[other]]->symbol.range.start < classes_[origin]->symbol.range.start) origin = path[other];
+					cyclic_classes.insert(path[index]);
+					classes_[path[index]]->inheritance_error_origin = origin;
+				}
 				break;
 			}
 			positions[current_id] = path.size();
@@ -849,16 +860,18 @@ bool Workspace::update_document_locked(std::shared_ptr<Document> replacement,
 	}
 
 	auto old_semantics = document_semantics(*previous->second);
-	std::unordered_map<std::string, std::pair<std::string, std::string>> inheritance;
+	struct InheritanceState { std::string base, error, origin; };
+	std::unordered_map<std::string, InheritanceState> inheritance;
 	for (const auto &record : previous->second->classes()) {
-		inheritance[record.symbol.id] = {record.base_class_id, record.inheritance_error};
+		inheritance[record.symbol.id] = {record.base_class_id, record.inheritance_error, record.inheritance_error_origin};
 	}
 	unregister_document(*previous->second);
 	documents_[uri] = replacement;
 	for (auto &record : replacement->classes()) {
 		if (auto found = inheritance.find(record.symbol.id); found != inheritance.end()) {
-			record.base_class_id = found->second.first;
-			record.inheritance_error = found->second.second;
+			record.base_class_id = found->second.base;
+			record.inheritance_error = found->second.error;
+			record.inheritance_error_origin = found->second.origin;
 		}
 	}
 	register_document(*replacement);
@@ -1062,7 +1075,7 @@ ResolvedType Workspace::resolve_static_reference(std::string expression, const C
 	SourceLexicalMap lexical(expression);
 	auto code = lexical.masked_text(expression, 0, expression.size());
 	for (auto loader : {std::string_view("preload"), std::string_view("load")}) {
-		if (!expression.starts_with(loader)) continue;
+		if (!expression.starts_with(loader) || (expression.size() > loader.size() && identifier_byte(expression[loader.size()]))) continue;
 		auto open = code.find('(', loader.size());
 		auto close = code.find(')', open == std::string::npos ? 0 : open + 1);
 		if (open == std::string::npos || close == std::string::npos) return ResolvedType::unknown(expression);
@@ -1075,8 +1088,10 @@ ResolvedType Workspace::resolve_static_reference(std::string expression, const C
 		break;
 	}
 	if (!loaded_path) {
-		if (auto path = quoted_value(expression)) {
-			current = resolve_path(*path);
+		if (!lexical.spans().empty() && lexical.spans().front().begin == 0 && lexical.spans().front().closed) {
+			const auto &span = lexical.spans().front();
+			current = resolve_path(expression.substr(span.content_begin, span.content_end - span.content_begin));
+			suffix = expression.substr(span.end);
 			loaded_path = true;
 		} else if (expression.starts_with("uid://") || expression.starts_with("res://")) {
 			current = resolve_path(expression);
@@ -1182,7 +1197,11 @@ std::vector<const Symbol *> Workspace::all_members(const ClassRecord &record, Me
 }
 
 const Symbol *Workspace::find_member(const ClassRecord &record, std::string_view name) const {
-	for (auto *member : all_members(record)) if (member->name == name) return member;
+	auto members = all_members(record);
+	for (auto *member : members) if (member->name == name) return member;
+	for (auto *member : members) {
+		if (member->kind == SymbolKind::Enum) for (const auto &value : member->children) if (value.name == name) return &value;
+	}
 	return nullptr;
 }
 
@@ -1194,11 +1213,13 @@ const ClassRecord *Workspace::enclosing_class(const ClassRecord &record) const {
 }
 
 const Symbol *Workspace::find_lexical_member(const ClassRecord &record, std::string_view name) const {
-	for (auto *scope = enclosing_class(record); scope; scope = enclosing_class(*scope)) {
-		for (const auto &member : scope->members) {
-			if (member.name != name) continue;
-			if (member.kind == SymbolKind::Constant || member.kind == SymbolKind::Enum ||
-					member.kind == SymbolKind::Class || member.is_static) return &member;
+	std::unordered_set<std::string> visited;
+	for (auto *base = &record; base && visited.insert(base->symbol.id).second; base = find_class(base->base_class_id)) {
+		for (auto *scope = enclosing_class(*base); scope; scope = enclosing_class(*scope)) {
+			for (const auto &member : scope->members) {
+				if (member.name != name) continue;
+				if (member.kind == SymbolKind::Constant || member.kind == SymbolKind::Enum || member.kind == SymbolKind::Class || member.is_static) return &member;
+			}
 		}
 	}
 	return nullptr;
@@ -1247,11 +1268,12 @@ ResolvedType Workspace::type_from_name(std::string name, const ClassRecord *cont
 		if (auto *record = find_class(name)) return {TypeKind::ScriptClass, record->symbol.name, name, true};
 		return type_for_resource_path(name, context);
 	}
-	if (global_classes_.contains(name)) return {TypeKind::ScriptClass, name, global_classes_.at(name), true};
 	if (context && classes_.contains(context->symbol.id + "." + name)) {
 		return {TypeKind::ScriptClass, name, context->symbol.id + "." + name, true};
 	}
 	if (context) {
+		if (auto *member = native_api_.find_member(native_base(*context), name); member && member->kind == SymbolKind::Enum)
+			return {TypeKind::Enum, member->name, "nativeenum:" + member->owner + "." + member->name, false};
 		std::unordered_set<std::string> stack;
 		auto resolved = resolve_static_reference(name, context, stack);
 		// A type annotation accepts metatype constants (preloaded scripts, class
@@ -1265,6 +1287,7 @@ ResolvedType Workspace::type_from_name(std::string name, const ClassRecord *cont
 		}
 	}
 	if (name == "Callable") return {TypeKind::Callable, name};
+	if (global_classes_.contains(name)) return {TypeKind::ScriptClass, name, global_classes_.at(name), true};
 	if (name == "Signal") return {TypeKind::Signal, name};
 	if (native_api_.is_global_enum(name)) return {TypeKind::Enum, name, "global:" + name, false};
 	if (auto dot = name.rfind('.'); dot != std::string::npos &&
@@ -1351,7 +1374,7 @@ ResolvedType Workspace::type_of_symbol(const Symbol &symbol, const Document &doc
 	}
 	else if (!symbol.declared_type.empty()) result = type_from_name(symbol.declared_type, context);
 	else if (symbol.kind == SymbolKind::Enum) result = {TypeKind::Enum, symbol.name, symbol.id};
-	else if (!symbol.initializer.empty() && (symbol.kind == SymbolKind::Constant || symbol.is_inferred)) result = infer_expression(symbol.initializer, *declaration_document, context,
+	else if (!symbol.initializer.empty() && (symbol.kind == SymbolKind::Constant || symbol.is_inferred || symbol.is_parameter)) result = infer_expression(symbol.initializer, *declaration_document, context,
 		declaration_document == &document ? position : symbol.range.start, stack);
 	else if (symbol.is_iteration_variable && !symbol.initializer.empty()) {
 		result = iterable_value_type(infer_expression(symbol.initializer, *declaration_document, context,
@@ -2061,8 +2084,14 @@ std::optional<CompletionItem> Workspace::resolve_completion_item(std::string_vie
 
 bool Workspace::is_assignable(const ResolvedType &expected, const ResolvedType &actual) const {
 	if (expected.kind == TypeKind::Variant || actual.kind == TypeKind::Variant || !expected.known() || !actual.known()) return true;
-	if (expected.kind == actual.kind && (expected.name == actual.name ||
-			(!expected.symbol_id.empty() && expected.symbol_id == actual.symbol_id))) {
+	if (expected.kind == actual.kind && ((!expected.symbol_id.empty() && !actual.symbol_id.empty()) ?
+			expected.symbol_id == actual.symbol_id : expected.name == actual.name)) {
+		if (!expected.arguments.empty() && !actual.arguments.empty()) {
+			if (expected.arguments.size() != actual.arguments.size()) return false;
+			for (size_t i = 0; i < expected.arguments.size(); ++i)
+				if (expected.arguments[i].kind != actual.arguments[i].kind || expected.arguments[i].name != actual.arguments[i].name ||
+						expected.arguments[i].symbol_id != actual.arguments[i].symbol_id) return false;
+		}
 		if ((expected.kind != TypeKind::ScriptClass && expected.kind != TypeKind::NativeClass) ||
 				expected.instance == actual.instance) return true;
 	}
@@ -2071,6 +2100,8 @@ bool Workspace::is_assignable(const ResolvedType &expected, const ResolvedType &
 	if (expected.kind == TypeKind::Builtin && expected.name == "RID" && actual.kind == TypeKind::NativeClass) return true;
 	if (expected.kind == TypeKind::Enum && actual.kind == TypeKind::Builtin && actual.name == "int") return true;
 	if (expected.kind == TypeKind::Builtin && expected.name == "int" && actual.kind == TypeKind::Enum) return true;
+	if (expected.kind == TypeKind::Builtin && expected.name == "Dictionary" && actual.kind == TypeKind::Enum &&
+			!actual.symbol_id.starts_with("nativeenum:") && !actual.symbol_id.starts_with("global:")) return true;
 	if (actual.kind == TypeKind::ScriptClass) {
 		if (!actual.instance) {
 			if (expected.kind != TypeKind::NativeClass) return false;
@@ -2101,6 +2132,8 @@ bool Workspace::is_assignable(const ResolvedType &expected, const ResolvedType &
 }
 
 bool Workspace::is_potential_downcast(const ResolvedType &expected, const ResolvedType &actual) const {
+	if ((expected.kind != TypeKind::NativeClass && expected.kind != TypeKind::ScriptClass) ||
+			(actual.kind != TypeKind::NativeClass && actual.kind != TypeKind::ScriptClass)) return false;
 	if (!expected.known() || !actual.known() || expected.kind == TypeKind::Variant || actual.kind == TypeKind::Variant) return false;
 	if (is_assignable(expected, actual)) return false;
 	return is_assignable(actual, expected);
@@ -3371,7 +3404,7 @@ std::vector<Diagnostic> Workspace::diagnostics(const std::string &uri) const {
 			add("duplicate-global-class", "Global class \"" + record.global_name + "\" is declared more than once.",
 				record.symbol.selection_range);
 		}
-		if (!record.inheritance_error.empty()) add(record.inheritance_error.find("Cyclic") != std::string::npos ?
+		if (!record.inheritance_error.empty() && (record.inheritance_error_origin.empty() || record.inheritance_error_origin == record.symbol.id)) add(record.inheritance_error.find("Cyclic") != std::string::npos ?
 			"inheritance-cycle" : "unresolved-base", record.inheritance_error, record.symbol.range);
 		std::unordered_map<std::string, const Symbol *> declarations;
 		for (const auto &member : record.members) {
@@ -3385,6 +3418,8 @@ std::vector<Diagnostic> Workspace::diagnostics(const std::string &uri) const {
 			}
 			auto inspect_symbol = [&](const Symbol &symbol) {
 				if (!symbol.declared_type.empty() && !type_from_name(symbol.declared_type, &record).known()) {
+					auto root = symbol.declared_type.substr(0, symbol.declared_type.find('.'));
+					if (auto *alias = document->find_local(root, symbol.range.start); alias && alias->kind == SymbolKind::Constant && alias->range.start < symbol.range.start) return;
 					if (auto message = invalid_type_message(symbol.declared_type, &record)) {
 						add("invalid-type", *message, symbol.selection_range);
 					} else {

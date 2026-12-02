@@ -332,6 +332,27 @@ int main() {
 			"deferred broken-syntax recovery matches eager analysis");
 	}
 
+	const std::string cycle = "class A extends B:\n\tpass\nclass B extends A:\n\tpass\n";
+	auto cycle_count = [&]() {
+		auto diagnostics = workspace.diagnostics(base_uri);
+		return std::count_if(diagnostics.begin(), diagnostics.end(), [](const Diagnostic &item) {
+			return item.code == "inheritance-cycle";
+		});
+	};
+	expect(workspace.update_document(base_uri, cycle, 30, &error, &impact) && cycle_count() == 1,
+		"one inheritance-cycle diagnostic is emitted per document component");
+	expect(workspace.update_document(base_uri, cycle + "# body edit\n", 31, &error, &impact) &&
+		!impact.full_rebuild && cycle_count() == 1, "body edits retain inheritance-cycle ownership");
+
+	const std::string concrete = "class Parent:\n\tpass\nfunc make():\n\tvar value := Parent.new()\n\tprint(value)\n";
+	expect(workspace.update_document(base_uri, concrete, 32, &error, &impact), "concrete class overlay loads");
+	expect(workspace.update_document(base_uri, "@abstract " + concrete, 33, &error, &impact) && impact.full_rebuild,
+		"changing class abstractness invalidates the declaration graph");
+	auto abstract_diagnostics = workspace.diagnostics(base_uri);
+	expect(std::any_of(abstract_diagnostics.begin(), abstract_diagnostics.end(), [](const Diagnostic &item) {
+		return item.code == "abstract-instantiation";
+	}), "an abstractness edit updates constructor diagnostics");
+
 	expect(!workspace.update_document("untitled:editor", "var invalid = 1", 1, &error, &impact) &&
 		error == "invalid file URI", "invalid update URI is rejected before parsing");
 	Document outside("untitled:editor", "res://invalid.gd", "var invalid = 1", 1, Document::Analysis::Deferred);

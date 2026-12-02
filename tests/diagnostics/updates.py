@@ -131,6 +131,14 @@ def main():
                                             'contentChanges': [{'text': empty_block.replace('# unfinished', 'pass')}]})
             verify([])
 
+            cyclic = 'var first := second\nvar second := first\n'
+            acyclic = cyclic.replace('second := first', 'second := 1')
+            for version, source, codes in ((8, cyclic, ['cyclic-reference']), (9, acyclic, []),
+                                           (10, cyclic, ['cyclic-reference']), (11, acyclic, [])):
+                send('textDocument/didChange', {'textDocument': {'uri': uri, 'version': version},
+                                                'contentChanges': [{'text': source}]})
+                verify(codes, 1)
+
             send('shutdown', {}, 99)
             take(lambda m: m.get('id') == 99)
             send('exit', {})

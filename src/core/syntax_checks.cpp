@@ -1,6 +1,7 @@
 #include "core/syntax_checks.hpp"
 #include "core/text.hpp"
 #include "core/syntax_walk.hpp"
+#include "core/gdscript_api.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -166,6 +167,7 @@ std::vector<ParseIssue> structural_issues(const Document &document) {
 					if (extends) add(R"("extends" can only be used once.)", statement.range);
 					else extends = &statement;
 				} else if (statement.kind == "expression_statement") {
+					if (statement.children.size() == 1 && statement.children.front().kind == "string") continue;
 					auto text = trim(document.text(statement));
 					if (text == "tool") add(R"(The "tool" keyword was removed in Godot 4. Use the "@tool" annotation instead.)", statement.range);
 					else add("Unexpected \"" + class_body_token(statement, document) + "\" in class body.", statement.range);
@@ -199,7 +201,11 @@ std::vector<ParseIssue> structural_issues(const Document &document) {
 		}
 		if (node.kind == "function_definition" || node.kind == "constructor_definition" || node.kind == "lambda") {
 			loops = 0;
-			if (node.kind == "function_definition" && !field(node, "name")) {
+			if (node.kind == "lambda") {
+				auto *body = field(node, "body");
+				if (!body || body->children.empty()) add("A lambda function must have a \":\" followed by a body.", node.range);
+			}
+			if (node.kind == "function_definition" && (!field(node, "name") || parent == "body")) {
 				add("Standalone lambdas cannot be accessed; assign the lambda or pass it as an argument.",
 					{node.range.start, byte_to_position(document.source(), node.start_byte + 4)});
 			}
@@ -212,6 +218,10 @@ std::vector<ParseIssue> structural_issues(const Document &document) {
 			}
 		}
 		if (node.kind == "function_definition" && field(node, "name") && trim(document.text(*field(node, "name"))) == "_static_init") {
+			if (!contains_kind(node, "static_keyword")) add("Static constructor must be declared static.", node.range);
+			if (auto *return_type = field(node, "return_type"); return_type && trim(document.text(*return_type)) != "void")
+				add("Constructor cannot return a value.", return_type->range);
+			else if (auto *statement = return_with_value(node, document)) add("Constructor cannot return a value.", statement->range);
 			if (auto *parameters = field(node, "parameters"); parameters && !parameters->children.empty()) {
 				add("Static constructor cannot have parameters.", parameters->range);
 			}
@@ -228,9 +238,19 @@ std::vector<ParseIssue> structural_issues(const Document &document) {
 		}
 		if (node.kind == "parameters") {
 			bool optional = false;
+			bool rest = false;
 			std::unordered_set<std::string> names;
 			for (const auto &parameter : node.children) {
 				if (parameter.kind == "comment" || parameter.has_error) continue;
+				if (rest) add("Cannot have parameters after the rest parameter.", parameter.range);
+				if (parameter.kind == "variadic_parameter") {
+					rest = true;
+					const SyntaxNode *type = nullptr;
+					walk_syntax(parameter, [&](const SyntaxNode &child) { if (child.field == "type") type = &child; return type == nullptr; });
+					if (type && trim(document.text(*type)) != "Array") add("The rest parameter type must be Array.", parameter.range);
+					if (contains_kind(parameter, "default_parameter") || contains_kind(parameter, "typed_default_parameter"))
+						add("The rest parameter cannot have a default value.", parameter.range);
+				}
 				auto name = node_name(parameter, document);
 				if (!name.empty() && !names.insert(name).second) {
 					add("Parameter with name \"" + name + "\" was already declared for this " +
@@ -291,7 +311,7 @@ std::vector<ParseIssue> structural_issues(const Document &document) {
 			std::vector<const SyntaxNode *> bindings;
 			descendants(node, "pattern_binding", bindings);
 			size_t patterns = 0;
-			for (const auto &child : node.children) if (child.field != "body" && child.kind != "comment" && child.kind != "annotation") ++patterns;
+			for (const auto &child : node.children) if (child.field != "body" && child.kind != "pattern_guard" && child.kind != "comment" && child.kind != "annotation") ++patterns;
 			if (patterns > 1 && !bindings.empty()) add("Cannot use a variable bind with multiple patterns.", bindings.front()->range);
 			std::unordered_set<std::string> names;
 			for (auto *binding : bindings) {
@@ -312,6 +332,13 @@ std::vector<ParseIssue> structural_issues(const Document &document) {
 			for (const auto &child : node.children) if (child.kind == "identifier" && document.text(child) == "yield") {
 				add("The function \"yield\" was removed in Godot 4. Use \"await\" instead.", child.range);
 			}
+		}
+		if (node.kind == "expression_statement" && !node.children.empty() && node.children.front().kind == "lambda")
+			add("Standalone lambdas cannot be accessed. Consider assigning it to a variable.", node.range);
+		if ((node.kind == "subscript" || node.kind == "attribute_subscript") && parent != "type" && node.field != "type" && node.field != "return_type") {
+			if (auto *arguments = field(node, "arguments"); arguments &&
+					(trim(document.text(*arguments)).empty() || trim(document.text(*arguments)) == "[]"))
+				add("Expected expression after \"[\".", arguments->range);
 		}
 		for (auto child_it = node.children.rbegin(); child_it != node.children.rend(); ++child_it) {
 			const auto &child = *child_it;
@@ -336,6 +363,19 @@ std::vector<ParseIssue> structural_issues(const Document &document) {
 std::vector<ParseIssue> lexical_issues(const Document &document) {
 	std::vector<ParseIssue> result;
 	auto add = [&](std::string message, Range range) { result.push_back({range, std::move(message)}); };
+	for (const auto &span : document.lexical().spans()) {
+		if (span.kind != SourceLexicalKind::Comment && !span.closed)
+			add("Unterminated string.", {byte_to_position(document.source(), span.begin), byte_to_position(document.source(), span.end)});
+	}
+	const auto &code_bytes = document.lexical().code();
+	for (size_t i = 1; i < document.source().size(); ++i) {
+		const auto &source = document.source();
+		if (i >= 2 && code_bytes[i - 1] && code_bytes[i] && (source[i] == '+' || source[i] == '-') && source[i - 1] == source[i] &&
+				(identifier_byte(source[i - 2]) || source[i - 2] == ')' || source[i - 2] == ']') &&
+				(i + 1 == source.size() || std::string_view(")],\n\r;").find(source[i + 1]) != std::string_view::npos))
+			add("Expected expression after \"" + std::string(1, source[i]) + "\" operator.",
+				{byte_to_position(source, i - 1), byte_to_position(source, i + 1)});
+	}
 	walk_syntax(document.syntax_root(), [&](const SyntaxNode &node) {
 		if (node.kind == "escape_sequence") {
 			auto value = document.text(node);
@@ -358,6 +398,13 @@ std::vector<ParseIssue> lexical_issues(const Document &document) {
 			} else if (value.starts_with("\\x")) valid = all_digits(2, 2, 16);
 			else if (value.starts_with("\\o")) valid = all_digits(2, 3, 8);
 			if (!valid) add("Invalid escape in string.", node.range);
+		}
+		if ((node.kind == "identifier" || node.kind == "name") && confusable_identifier(document.text(node))) {
+			auto skeleton = identifier_skeleton(document.text(node));
+			for (auto keyword : gdscript_reserved_words()) if (skeleton == identifier_skeleton(keyword)) {
+				add("Identifier is visually similar to a GDScript keyword and is not allowed.", node.range);
+				break;
+			}
 		}
 		return true;
 	});
@@ -395,6 +442,8 @@ std::vector<ParseIssue> lexical_issues(const Document &document) {
 				add(R"(Expected annotation identifier after "@".)",
 					{{line_number, static_cast<uint32_t>(indent_bytes)}, {line_number, static_cast<uint32_t>(indent_bytes + 1)}});
 			}
+			if (plain.ends_with(" else"))
+				add("Expected expression after \"else\".", {byte_to_position(source, end - 4), byte_to_position(source, end)});
 			if (plain.ends_with(" is") || plain.ends_with(" is not") || plain.find(" is:") != std::string_view::npos || plain.find(" is not:") != std::string_view::npos) {
 				auto at = plain.rfind("is");
 				add(R"(Expected type specifier after "is".)",
@@ -436,7 +485,7 @@ std::vector<ParseIssue> lexical_issues(const Document &document) {
 		bool explicit_continuation = meaningful_end > offset && source[meaningful_end - 1] == '\\' &&
 			lexical.code()[meaningful_end - 1];
 		auto newline_kind = lexical.kind_at(end);
-		continuation = delimiters > 0 || explicit_continuation ||
+		continuation = (continuation && (trim(code).empty() || code.front() == '#')) || delimiters > 0 || explicit_continuation ||
 			(newline_kind != SourceLexicalKind::Code && newline_kind != SourceLexicalKind::Comment);
 		offset = end == source.size() ? source.size() : end + 1;
 		++line_number;

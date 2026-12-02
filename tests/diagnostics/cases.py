@@ -94,11 +94,19 @@ def main():
                 directory = pathlib.Path(temporary)
                 script = prepare(directory, case)
                 api = ROOT / case['api'] if 'api' in case else API
-                if case.get('operator_metadata') is False:
+                if case.get('operator_metadata') is False or case.get('access_metadata') is False:
                     metadata = json.loads(API.read_text(encoding='utf-8'))
-                    metadata['gdscript_lsp_schema'] = 2
-                    for builtin in metadata['builtin_classes']:
-                        builtin.pop('operators', None)
+                    if case.get('operator_metadata') is False:
+                        metadata['gdscript_lsp_schema'] = 2
+                        for builtin in metadata['builtin_classes']:
+                            builtin.pop('operators', None)
+                    if case.get('access_metadata') is False:
+                        metadata['gdscript_lsp_schema'] = 3
+                        for native in metadata['classes']:
+                            native.pop('is_instantiable', None)
+                            for prop in native.get('properties', []):
+                                prop.pop('getter', None)
+                                prop.pop('setter', None)
                     api = directory / 'extension_api.json'
                     api.write_text(json.dumps(metadata), encoding='utf-8')
                 assert_diagnostics(case, query(binary, directory, script, api=api))

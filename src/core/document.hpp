@@ -18,6 +18,7 @@ struct ClassRecord {
 	std::string global_name;
 	std::string base_class_id;
 	std::string inheritance_error;
+	std::string inheritance_error_origin;
 	std::vector<Symbol> members;
 };
 

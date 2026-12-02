@@ -32,6 +32,7 @@ struct NativeArgument {
 	std::string type = "Variant";
 	bool has_default = false;
 	std::string default_value;
+	bool hard_type = true;
 
 	NativeArgument() = default;
 	NativeArgument(std::string p_name, std::string p_type, bool p_has_default = false,
@@ -56,6 +57,8 @@ struct NativeMember {
 	SymbolKind kind = SymbolKind::Property;
 	bool is_static = false;
 	bool is_virtual = false;
+	bool is_const = true;
+	std::optional<bool> read_only;
 	std::optional<CallableSignature> signature;
 	std::unordered_set<std::string> enum_values;
 };
@@ -72,6 +75,7 @@ struct NativeClass {
 	std::string name;
 	std::string parent;
 	bool builtin = false;
+	std::optional<bool> instantiable;
 	std::unordered_map<std::string, NativeMember> members;
 	std::vector<std::string> member_order;
 	std::vector<CallableSignature> constructors;

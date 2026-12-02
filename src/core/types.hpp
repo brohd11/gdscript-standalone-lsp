@@ -124,9 +124,12 @@ struct Symbol {
 	Range selection_range;
 	std::string declared_type;
 	std::string initializer;
+	std::string enum_owner;
 	std::string detail;
 	std::string documentation;
 	bool is_static = false;
+	bool is_abstract = false;
+	bool is_tool = false;
 	bool is_local = false;
 	bool is_parameter = false;
 	bool is_variadic = false;

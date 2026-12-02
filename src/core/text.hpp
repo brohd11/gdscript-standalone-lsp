@@ -12,6 +12,8 @@ size_t position_to_byte(std::string_view text, Position position);
 Position byte_to_position(std::string_view text, size_t byte_offset);
 // Byte-boundary helpers are for lexical scanning; is_identifier validates code points.
 bool identifier_byte(char value);
+std::string identifier_skeleton(std::string_view value);
+bool confusable_identifier(std::string_view value);
 bool identifier_start_byte(char value);
 bool is_identifier(std::string_view value);
 size_t identifier_end(std::string_view text, size_t offset);

@@ -738,7 +738,18 @@
     {
       "name": "compound_read",
       "source": "extends Node\nfunc test():\n    var value = 1\n    value += 2\n",
-      "expected": [],
+      "expected": [
+        {
+          "code": "unused-variable",
+          "severity": 2,
+          "range": {
+            "start": {
+              "line": 2,
+              "character": 8
+            }
+          }
+        }
+      ],
       "warnings": true
     },
     {
@@ -2272,12 +2283,19 @@
     {
       "name": "annotation_abstract_body",
       "source": "@abstract\nextends Node\n@abstract\nfunc required() -> void:\n    pass\n",
-      "expected": [{
-        "code": "syntax-error",
-        "message": "An abstract function cannot have a body.",
-        "severity": 1,
-        "range": {"start": {"line": 3, "character": 24}}
-      }],
+      "expected": [
+        {
+          "code": "syntax-error",
+          "message": "An abstract function cannot have a body.",
+          "severity": 1,
+          "range": {
+            "start": {
+              "line": 4,
+              "character": 4
+            }
+          }
+        }
+      ],
       "warnings": false,
       "godot_pattern": "An abstract function cannot have a body"
     },
@@ -2360,12 +2378,19 @@
     {
       "name": "constant_cycle",
       "source": "extends RefCounted\nconst A = B\nconst B = A\n",
-      "expected": [{
-        "code": "invalid-constant",
-        "message": "Could not resolve member \"A\": Cyclic reference.",
-        "severity": 1,
-        "range": {"start": {"line": 1, "character": 10}}
-      }],
+      "expected": [
+        {
+          "code": "cyclic-reference",
+          "message": "Could not resolve member: cyclic reference in declaration dependencies.",
+          "severity": 1,
+          "range": {
+            "start": {
+              "line": 2,
+              "character": 6
+            }
+          }
+        }
+      ],
       "warnings": false,
       "godot_pattern": "Cyclic reference"
     },
@@ -3096,6 +3121,63 @@
         }
       ],
       "godot_pattern": "return.*Signal"
+    },
+    {
+      "name": "override_inherits_return_type_4_6",
+      "source": "class Base:\n    func value() -> int:\n        return 1\nclass Child extends Base:\n    func value():\n        return \"bad\"\n",
+      "api": "data/godot-4.6-extension-api.json",
+      "expected": [],
+      "warnings": false
+    },
+    {
+      "name": "override_inherits_return_type_4_7",
+      "source": "class Base:\n    func value() -> int:\n        return 1\nclass Child extends Base:\n    func value():\n        return \"bad\"\n",
+      "api": "data/godot-4.7-extension-api.json",
+      "expected": [
+        {
+          "code": "return-type-mismatch",
+          "severity": 1,
+          "range": {
+            "start": {
+              "line": 5,
+              "character": 15
+            }
+          }
+        }
+      ],
+      "warnings": false
+    },
+    {
+      "name": "missing_native_access_metadata",
+      "source": "func test():\n    var placeholder := InstancePlaceholder.new()\n    var tree := SceneTree.new()\n    tree.root = Window.new()\n",
+      "access_metadata": false,
+      "expected": [],
+      "warnings": false
+    },
+    {
+      "name": "enum_implicit_zero_after_negative",
+      "source": "enum Choice { NEGATIVE = -1, ZERO }\nvar choice: Choice\nfunc test():\n    print(choice)\n",
+      "warnings": true,
+      "settings": "gdscript/warnings/enum_variable_without_default=1\n",
+      "expected": []
+    },
+    {
+      "name": "computed_false_assert_excludes_literal_false",
+      "source": "func test():\n    assert(1 == 2)\n    assert(false)\n",
+      "warnings": true,
+      "settings": "gdscript/warnings/assert_always_false=1\n",
+      "expected": [
+        {
+          "code": "assert-always-false",
+          "severity": 2,
+          "range": {
+            "start": {
+              "line": 1,
+              "character": 4
+            }
+          }
+        }
+      ]
     }
   ]
 }

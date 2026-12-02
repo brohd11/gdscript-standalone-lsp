@@ -64,6 +64,9 @@ void add_members(NativeClass &target, const json &source, const char *key, Symbo
 		member.kind = kind;
 		member.is_static = entry.value("is_static", false);
 		member.is_virtual = entry.value("is_virtual", false);
+		member.is_const = entry.value("is_const", true);
+		if (kind == SymbolKind::Property && (entry.contains("getter") || entry.contains("setter")))
+			member.read_only = entry.value("setter", "").empty();
 		member.documentation = entry.value("description", "");
 		std::vector<std::string> enum_value_order;
 		if (kind == SymbolKind::Enum) {
@@ -141,6 +144,7 @@ bool NativeApi::load(const std::filesystem::path &path, std::string *error) {
 			if (value.name.empty()) continue;
 			value.parent = entry.value("inherits", builtin ? "" : "Object");
 			value.builtin = builtin;
+			if (entry.contains("is_instantiable")) value.instantiable = entry.value("is_instantiable", true);
 			value.operators_known = builtin && entry.contains("operators") && entry["operators"].is_array();
 			if (value.operators_known) for (const auto &op : entry["operators"]) {
 				value.operators.push_back({op.value("name", ""), op.value("right_type", ""), op.value("return_type", "Variant")});
@@ -159,9 +163,42 @@ bool NativeApi::load(const std::filesystem::path &path, std::string *error) {
 	};
 	load_classes("builtin_classes", true);
 	load_classes("classes", false);
+	// Object.free is supplied by GDScript, so it is absent from the extension API.
+	if (auto object = classes_.find("Object"); object != classes_.end() && !object->second.members.contains("free")) {
+		NativeMember member;
+		member.owner = "Object";
+		member.name = "free";
+		member.kind = SymbolKind::Method;
+		member.signature = CallableSignature{};
+		member.detail = "func Object.free() -> void";
+		object->second.members["free"] = std::move(member);
+		object->second.member_order.push_back("free");
+		NativeMember property;
+		property.owner = "Object";
+		property.name = "script";
+		property.type = "Script";
+		property.kind = SymbolKind::Property;
+		object->second.members.try_emplace("script", std::move(property));
+		if (version_info_ >= GodotVersion{4, 7, 0}) {
+			NativeMember method;
+			method.owner = "Object";
+			method.name = "_get_property_list";
+			method.kind = SymbolKind::Method;
+			method.is_virtual = true;
+			method.signature = CallableSignature{"Array[Dictionary]", {}, false};
+			object->second.members.try_emplace(method.name, std::move(method));
+		}
+	}
 	for (const auto &entry : data.value("utility_functions", json::array())) {
 		auto name = entry.value("name", "");
-		if (!name.empty()) utility_functions_[name] = callable_signature(entry, arity_known);
+		if (!name.empty()) {
+			auto signature = callable_signature(entry, arity_known);
+			// The API includes a representative argument for the vararg payload.
+			// Only min/max have a required fixed prefix (two arguments).
+			if (signature.is_vararg && name != "min" && name != "max")
+				for (auto &argument : signature.arguments) argument.has_default = true;
+			utility_functions_[name] = std::move(signature);
+		}
 	}
 	for (const auto &entry : data.value("singletons", json::array())) {
 		auto name = entry.value("name", "");
