@@ -117,4 +117,39 @@ private:
 	GodotVersion version_info_;
 };
 
+// The Godot version the editor records in project.godot
+// ([application] config/features=PackedStringArray("4.7", ...)), as major.minor.0.
+std::optional<GodotVersion> project_feature_version(std::string_view project_settings);
+
+// The version that version-dependent rules should follow: the project's version when it
+// declares one (the API header when both share a major.minor, since it carries the patch),
+// otherwise the loaded API's header.
+GodotVersion target_godot_version(std::optional<GodotVersion> project, GodotVersion api_header);
+
+struct NativeApiSelection {
+	enum class Reason : uint8_t {
+		None,       // nothing found
+		Configured, // chosen by the caller (--api, GDSCRIPT_LSP_API)
+		Override,   // res://.godot/addons/gdscript_parser/extension_api.json
+		Exact,      // bundled file with the project's major.minor
+		Older,      // closest older bundled minor: the project's minor is not bundled
+		Newer,      // oldest bundled minor: the project is older than every bundled file
+		Default,    // no usable project version: newest bundled file
+	};
+	std::filesystem::path path;
+	std::optional<GodotVersion> project_version;
+	GodotVersion api_version; // major.minor of a bundled file
+	Reason reason = Reason::None;
+};
+
+// Picks native API metadata for a project: the project-generated override, otherwise the
+// bundled godot-<major>.<minor>-extension-api.json matching the version by major.minor.
+// The version is `version` when given (such as the running engine's), otherwise config/features.
+// Bundled files are collected from <root>/addons/_lib/gdscript_lsp/data, <root>/data and
+// extra_dirs; the first directory holding a given version wins.
+NativeApiSelection select_native_api(const std::filesystem::path &project_root,
+	const std::vector<std::filesystem::path> &extra_dirs = {},
+	std::optional<GodotVersion> version = std::nullopt);
+std::string describe(const NativeApiSelection &selection);
+
 } // namespace gdscript_lsp

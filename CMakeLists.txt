@@ -106,15 +106,15 @@ else()
   target_compile_options(gdscript-lsp PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-set(GDSCRIPT_LSP_API_SOURCE
-  "${CMAKE_CURRENT_SOURCE_DIR}/data/godot-4.6-extension-api.json"
+# Every bundled Godot API snapshot; the server picks one by the project's version.
+file(GLOB GDSCRIPT_LSP_API_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/data/godot-*-extension-api.json"
 )
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/share/gdscript-lsp")
-configure_file(
-  "${GDSCRIPT_LSP_API_SOURCE}"
-  "${CMAKE_BINARY_DIR}/share/gdscript-lsp/godot-4.6-extension-api.json"
-  COPYONLY
-)
+foreach(api_source IN LISTS GDSCRIPT_LSP_API_SOURCES)
+  get_filename_component(api_name "${api_source}" NAME)
+  configure_file("${api_source}" "${CMAKE_BINARY_DIR}/share/gdscript-lsp/${api_name}" COPYONLY)
+endforeach()
 
 include(CTest)
 if(BUILD_TESTING)
@@ -163,7 +163,7 @@ endif()
 
 include(GNUInstallDirs)
 install(TARGETS gdscript-lsp RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-install(FILES "${GDSCRIPT_LSP_API_SOURCE}"
+install(FILES ${GDSCRIPT_LSP_API_SOURCES}
   DESTINATION "${CMAKE_INSTALL_DATADIR}/gdscript-lsp"
 )
 install(FILES README.md THIRD_PARTY_NOTICES.md

@@ -240,13 +240,14 @@ function Invoke-Install(
         Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
         $package = Join-Path $unpacked "$Binary-$target"
         $sourceBinary = Join-Path $package "bin\$Binary.exe"
-        $sourceApi = Join-Path $package 'share\gdscript-lsp\godot-4.6-extension-api.json'
+        $sourceApis = @(Get-ChildItem -LiteralPath (Join-Path $package 'share\gdscript-lsp') `
+            -Filter 'godot-*-extension-api.json' -File -ErrorAction SilentlyContinue)
         $sourceReadme = Join-Path $package 'share\doc\gdscript-lsp\README.md'
         $sourceNotices = Join-Path $package 'share\doc\gdscript-lsp\THIRD_PARTY_NOTICES.md'
         if (-not (Test-Path -LiteralPath $sourceBinary -PathType Leaf)) {
             throw "archive did not contain bin\$Binary.exe"
         }
-        if (-not (Test-Path -LiteralPath $sourceApi -PathType Leaf)) {
+        if ($sourceApis.Count -eq 0) {
             throw 'archive did not contain the bundled Godot API metadata'
         }
         if (-not (Test-Path -LiteralPath $sourceReadme -PathType Leaf)) {
@@ -266,11 +267,15 @@ function Invoke-Install(
 
         Install-StagedFile $sourceReadme (Join-Path $docDir 'README.md') $false
         Install-StagedFile $sourceNotices (Join-Path $docDir 'THIRD_PARTY_NOTICES.md') $false
-        Install-StagedFile $sourceApi (Join-Path $dataDir 'godot-4.6-extension-api.json') $false
+        foreach ($sourceApi in $sourceApis) {
+            Install-StagedFile $sourceApi.FullName (Join-Path $dataDir $sourceApi.Name) $false
+        }
         Install-StagedFile $sourceBinary (Join-Path $BinDir "$Binary.exe") $true
 
         Write-Host "installed -> $(Join-Path $BinDir "$Binary.exe")"
-        Write-Host "metadata  -> $(Join-Path $dataDir 'godot-4.6-extension-api.json')"
+        foreach ($sourceApi in $sourceApis) {
+            Write-Host "metadata  -> $(Join-Path $dataDir $sourceApi.Name)"
+        }
     } finally {
         Remove-Item -LiteralPath $temporary -Recurse -Force -ErrorAction SilentlyContinue
     }

@@ -166,6 +166,106 @@ int main() {
 			"future targets still validate known annotation definitions");
 		std::filesystem::remove_all(future_fixture);
 	}
+	{
+		// The project's config/features version picks the bundled API by major.minor.
+		expect(project_feature_version("[application]\nconfig/features=PackedStringArray(\"4.7\", \"Forward Plus\")\n") ==
+			GodotVersion{4, 7, 0}, "config/features version is read");
+		expect(project_feature_version("[application]\nconfig/features=PackedStringArray(\"C#\", \"4.6\")\n") ==
+			GodotVersion{4, 6, 0}, "the version is the first major.minor feature, wherever it appears");
+		expect(!project_feature_version("[application]\nconfig/name=\"x\"\n"), "no config/features means no version");
+		expect(!project_feature_version("[application]\nconfig/features=PackedStringArray(\"4.x\", \"4\")\n"),
+			"malformed versions are ignored");
+		expect(!project_feature_version("[rendering]\nconfig/features=PackedStringArray(\"4.7\")\n"),
+			"config/features outside [application] is ignored");
+		expect(target_godot_version(GodotVersion{4, 7, 0}, {4, 7, 2}) == GodotVersion{4, 7, 2},
+			"a matching API header supplies the patch");
+		expect(target_godot_version(GodotVersion{4, 8, 0}, {4, 7, 2}) == GodotVersion{4, 8, 0},
+			"the project version wins over a fallback API");
+		expect(target_godot_version(std::nullopt, {4, 7, 2}) == GodotVersion{4, 7, 2},
+			"without a project version the API header is the target");
+
+		auto selection_root = std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()) /
+			("gdscript-lsp-api-selection-" + std::to_string(
+				std::chrono::steady_clock::now().time_since_epoch().count()));
+		auto write = [](const std::filesystem::path &path, const std::string &text) {
+			std::filesystem::create_directories(path.parent_path());
+			std::ofstream(path) << text;
+		};
+		auto stub_api = [](uint32_t minor, uint32_t patch) {
+			return "{\"header\":{\"version_major\":4,\"version_minor\":" + std::to_string(minor) +
+				",\"version_patch\":" + std::to_string(patch) + "},\"classes\":[{\"name\":\"Object\"}," +
+				"{\"name\":\"RefCounted\",\"inherits\":\"Object\"}]}";
+		};
+		auto project = selection_root / "project";
+		auto shared = selection_root / "share";
+		write(project / "data/godot-4.6-extension-api.json", stub_api(6, 3));
+		write(project / "data/godot-4.7-extension-api.json", stub_api(7, 2));
+		write(project / "data/notes.json", "{}");
+		write(project / "main.gd", "@annotation_added_after_4_7\nfunc test() -> void:\n\tpass\n");
+		auto select_for = [&](const std::string &features, std::vector<std::filesystem::path> extra = {}) {
+			write(project / "project.godot", features.empty() ? "[application]\n" :
+				"[application]\nconfig/features=PackedStringArray(" + features + ")\n");
+			return select_native_api(project, extra);
+		};
+		using Reason = NativeApiSelection::Reason;
+		auto selected = select_for("\"4.7\", \"Forward Plus\"");
+		expect(selected.reason == Reason::Exact && selected.path.filename() == "godot-4.7-extension-api.json",
+			"a 4.7 project uses the bundled 4.7 API: " + describe(selected));
+		selected = select_for("\"4.6\"");
+		expect(selected.reason == Reason::Exact && selected.path.filename() == "godot-4.6-extension-api.json",
+			"a 4.6 project uses the bundled 4.6 API: " + describe(selected));
+		selected = select_for("\"4.8\"");
+		expect(selected.reason == Reason::Older && selected.api_version == GodotVersion{4, 7, 0},
+			"an unbundled newer minor uses the closest older API: " + describe(selected));
+		selected = select_for("\"4.5\"");
+		expect(selected.reason == Reason::Newer && selected.api_version == GodotVersion{4, 6, 0},
+			"a minor older than every bundled API uses the oldest: " + describe(selected));
+		selected = select_for("");
+		expect(selected.reason == Reason::Default && selected.api_version == GodotVersion{4, 7, 0},
+			"no project version uses the newest API: " + describe(selected));
+		selected = select_for("\"3.5\"");
+		expect(selected.reason == Reason::Default && selected.api_version == GodotVersion{4, 7, 0},
+			"another major uses the newest API: " + describe(selected));
+
+		std::filesystem::remove(project / "data/godot-4.7-extension-api.json");
+		write(shared / "godot-4.7-extension-api.json", stub_api(7, 2));
+		selected = select_for("\"4.7\"", {shared});
+		expect(selected.reason == Reason::Exact && selected.path == shared / "godot-4.7-extension-api.json",
+			"a matching API in an extra directory beats an older one in the project: " + describe(selected));
+
+		// Workspace: a 4.8 project opens on the 4.7 file and targets 4.8, so unknown annotations stay lenient.
+		write(project / "data/godot-4.7-extension-api.json", stub_api(7, 2));
+		select_for("\"4.8\"");
+		Workspace selection_workspace;
+		expect(selection_workspace.open(project, {}, &error), "API selection workspace opens: " + error);
+		expect(selection_workspace.native_api().version_info() == GodotVersion{4, 7, 2},
+			"a 4.8 project loads the 4.7 API");
+		expect(selection_workspace.target_version() == GodotVersion{4, 8, 0}, "a 4.8 project targets 4.8");
+		auto selection_uri = selection_workspace.uri_for_path(project / "main.gd");
+		expect(selection_workspace.diagnostics(selection_uri).empty(),
+			"a 4.8 target accepts annotations newer than 4.7");
+		select_for("\"4.7\"");
+		expect(selection_workspace.open(project, {}, &error), "API selection workspace reopens: " + error);
+		expect(selection_workspace.target_version() == GodotVersion{4, 7, 2}, "a 4.7 project targets 4.7.2");
+		expect(!selection_workspace.diagnostics(selection_uri).empty(),
+			"a 4.7 target rejects unknown annotations");
+
+		// A caller-supplied version (the running engine inside Godot) replaces config/features.
+		selected = select_native_api(project, {}, GodotVersion{4, 6, 3});
+		expect(selected.reason == Reason::Exact && selected.api_version == GodotVersion{4, 6, 0},
+			"a version override selects its own API over config/features: " + describe(selected));
+		selection_workspace.set_godot_version(GodotVersion{4, 8, 0});
+		expect(selection_workspace.open(project, {}, &error), "overridden workspace opens: " + error);
+		expect(selection_workspace.native_api().version_info() == GodotVersion{4, 7, 2} &&
+			selection_workspace.target_version() == GodotVersion{4, 8, 0},
+			"a 4.8 override loads the 4.7 API and targets 4.8");
+		selection_workspace.set_godot_version(std::nullopt);
+
+		write(project / ".godot/addons/gdscript_parser/extension_api.json", stub_api(6, 3));
+		selected = select_for("\"4.7\"", {shared});
+		expect(selected.reason == Reason::Override, "a project-generated API overrides bundled files");
+		std::filesystem::remove_all(selection_root);
+	}
 
 	auto consumer_uri = workspace.uri_for_path(fixture / "consumer.gd");
 	{

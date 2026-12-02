@@ -439,15 +439,7 @@ bool Workspace::open(const std::filesystem::path &root, const std::filesystem::p
 			return false;
 		}
 	} else {
-		for (const auto &candidate : {
-				root_ / ".godot/addons/gdscript_parser/extension_api.json",
-				root_ / "addons/_lib/gdscript_lsp/data/godot-4.6-extension-api.json",
-				root_ / "data/godot-4.6-extension-api.json"}) {
-			if (std::filesystem::exists(candidate)) {
-				metadata = candidate;
-				break;
-			}
-		}
+		metadata = select_native_api(root_, {}, godot_version_override_).path;
 	}
 	if (!metadata.empty()) {
 		std::string api_error;
@@ -456,7 +448,10 @@ bool Workspace::open(const std::filesystem::path &root, const std::filesystem::p
 			return false;
 		}
 	}
-	annotation_registry_ = build_annotation_registry(native_api_.version_info());
+	auto project_version = godot_version_override_ ? godot_version_override_
+		: project_feature_version(read_file(root_ / "project.godot"));
+	target_version_ = target_godot_version(project_version, native_api_.version_info());
+	annotation_registry_ = build_annotation_registry(target_version_);
 	read_project_settings();
 	scan_uid_files();
 

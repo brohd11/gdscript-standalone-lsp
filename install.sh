@@ -101,7 +101,7 @@ readme_stage=""
 notices_stage=""
 cleanup() {
 	[ -z "$binary_stage" ] || rm -f "$binary_stage"
-	[ -z "$api_stage" ] || rm -f "$api_stage"
+	[ -z "$api_stage" ] || rm -rf "$api_stage"
 	[ -z "$readme_stage" ] || rm -f "$readme_stage"
 	[ -z "$notices_stage" ] || rm -f "$notices_stage"
 	rm -rf "$tmp"
@@ -128,22 +128,28 @@ tar -xzf "$tmp/$asset" -C "$tmp/unpacked" || die "could not extract $asset"
 
 package="$tmp/unpacked/$BINARY-$target"
 source_binary="$package/bin/$BINARY"
-source_api="$package/share/gdscript-lsp/godot-4.6-extension-api.json"
+source_api_dir="$package/share/gdscript-lsp"
 source_readme="$package/share/doc/gdscript-lsp/README.md"
 source_notices="$package/share/doc/gdscript-lsp/THIRD_PARTY_NOTICES.md"
 [ -f "$source_binary" ] || die "archive did not contain bin/$BINARY"
-[ -f "$source_api" ] || die "archive did not contain the bundled Godot API metadata"
+api_found=0
+for source_api in "$source_api_dir"/godot-*-extension-api.json; do
+	[ -f "$source_api" ] && api_found=1
+done
+[ "$api_found" = 1 ] || die "archive did not contain the bundled Godot API metadata"
 [ -f "$source_readme" ] || die "archive did not contain README.md"
 [ -f "$source_notices" ] || die "archive did not contain THIRD_PARTY_NOTICES.md"
 
 # Copy into temporary files on the destination filesystem, then rename them into
 # place. A failed download, checksum, extraction, or copy leaves the old install.
 binary_stage=$(mktemp "$BIN_DIR/.$BINARY.XXXXXX")
-api_stage=$(mktemp "$data_dir/.godot-4.6-extension-api.json.XXXXXX")
+api_stage=$(mktemp -d "$data_dir/.gdscript-lsp-api.XXXXXX")
 readme_stage=$(mktemp "$doc_dir/.README.md.XXXXXX")
 notices_stage=$(mktemp "$doc_dir/.THIRD_PARTY_NOTICES.md.XXXXXX")
 cp "$source_binary" "$binary_stage" || die "could not stage $BINARY"
-cp "$source_api" "$api_stage" || die "could not stage the Godot API metadata"
+for source_api in "$source_api_dir"/godot-*-extension-api.json; do
+	cp "$source_api" "$api_stage/" || die "could not stage the Godot API metadata"
+done
 cp "$source_readme" "$readme_stage" || die "could not stage README.md"
 cp "$source_notices" "$notices_stage" || die "could not stage THIRD_PARTY_NOTICES.md"
 chmod +x "$binary_stage"
@@ -151,13 +157,18 @@ mv -f "$readme_stage" "$doc_dir/README.md"
 readme_stage=""
 mv -f "$notices_stage" "$doc_dir/THIRD_PARTY_NOTICES.md"
 notices_stage=""
-mv -f "$api_stage" "$data_dir/godot-4.6-extension-api.json"
+for staged_api in "$api_stage"/godot-*-extension-api.json; do
+	mv -f "$staged_api" "$data_dir/$(basename "$staged_api")" || die "could not install the Godot API metadata"
+done
+rmdir "$api_stage"
 api_stage=""
 mv -f "$binary_stage" "$BIN_DIR/$BINARY"
 binary_stage=""
 
 echo "installed -> $BIN_DIR/$BINARY"
-echo "metadata  -> $data_dir/godot-4.6-extension-api.json"
+for source_api in "$source_api_dir"/godot-*-extension-api.json; do
+	echo "metadata  -> $data_dir/$(basename "$source_api")"
+done
 
 export_line="export PATH=\"\$PATH:$BIN_DIR\""
 marker="# added by install.sh -- $BIN_DIR on PATH"

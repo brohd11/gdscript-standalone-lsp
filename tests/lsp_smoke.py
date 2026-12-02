@@ -17,17 +17,22 @@ def packet(value):
     return f"Content-Length: {len(body)}\r\n\r\n".encode() + body
 
 
-def read_packet(stream):
-    length = None
+def read_packet(stream, skip_logs=True):
+    # The server logs its native API choice after initialize; most checks read
+    # messages in order and skip log notifications.
     while True:
-        line = stream.readline()
-        if not line:
-            raise RuntimeError("server closed before response")
-        if line == b"\r\n":
-            break
-        if line.lower().startswith(b"content-length:"):
-            length = int(line.split(b":", 1)[1])
-    return json.loads(stream.read(length))
+        length = None
+        while True:
+            line = stream.readline()
+            if not line:
+                raise RuntimeError("server closed before response")
+            if line == b"\r\n":
+                break
+            if line.lower().startswith(b"content-length:"):
+                length = int(line.split(b":", 1)[1])
+        message = json.loads(stream.read(length))
+        if not (skip_logs and message.get("method") == "window/logMessage"):
+            return message
 
 
 def read_response(stream, request_id):
@@ -1731,6 +1736,8 @@ try:
             packet({"jsonrpc": "2.0", "id": 206, "method": "initialize", "params": {"rootUri": root.as_uri()}})
         )
         assert read_response(stream, 206)["result"]["serverInfo"]["name"] == "gdscript-lsp"
+        # Consume the native API log that follows initialize, so only EOF remains.
+        assert read_packet(stream, skip_logs=False)["method"] == "window/logMessage"
         tcp_server.terminate()
         assert tcp_server.wait(timeout=5) == (1 if os.name == "nt" else 0)
         client.settimeout(5)
@@ -1823,5 +1830,27 @@ with tempfile.TemporaryDirectory(prefix="gdscript-lsp-regressions-") as temporar
     assert regression_responses[5]["result"]["items"] == [], regression_responses[5]
     assert regression_responses[6]["result"]["name"] == "int", regression_responses[6]
     assert regression_responses[7]["result"]["name"] == "int", regression_responses[7]
+
+# Without --api, the bundled API is chosen by the project's config/features
+# version. Run against an installed package, this also checks share/gdscript-lsp.
+with tempfile.TemporaryDirectory(prefix="gdscript-lsp-api-selection-") as temporary:
+    selection_root = pathlib.Path(temporary).resolve()
+    (selection_root / "project.godot").write_text(
+        '[application]\nconfig/features=PackedStringArray("4.7", "Forward Plus")\n', encoding="utf-8")
+    (selection_root / "main.gd").write_text("extends Node\n", encoding="utf-8")
+    environment = os.environ.copy()
+    environment.pop("GDSCRIPT_LSP_API", None)
+    server = subprocess.Popen(
+        [str(binary)], cwd=outside_root, env=environment,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    server.stdin.write(packet({"jsonrpc": "2.0", "id": 104, "method": "initialize",
+                               "params": {"rootUri": selection_root.as_uri()}}))
+    server.stdin.flush()
+    assert read_packet(server.stdout)["result"]["serverInfo"]["name"] == "gdscript-lsp"
+    selection_log = read_packet(server.stdout, skip_logs=False)
+    assert selection_log["method"] == "window/logMessage", selection_log
+    assert "Godot 4.7 project: using bundled Godot 4.7 API" in selection_log["params"]["message"], selection_log
+    stop_server(server)
 
 print("lsp smoke test passed")

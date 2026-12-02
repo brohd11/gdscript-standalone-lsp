@@ -62,9 +62,11 @@ diagnostic codes use kebab-case.
 
 ## Compatibility
 
-The language baseline is Godot 4.6 and conformance is tested against Godot
-4.6.3. Newer, unmodeled versions validate known annotations while accepting
-unknown annotation names. Older reduced API snapshots load conservatively and
+Godot 4.6 and 4.7 are supported, and conformance is tested against Godot's own
+GDScript test suite for 4.6.3 and 4.7.2 (see `tests/conformance`). The target
+version comes from the project's `project.godot`; see
+[native API selection](configuration.md#native-api-selection). Newer, unmodeled
+versions validate known annotations while accepting unknown annotation names. Older reduced API snapshots load conservatively and
 omit operator checks when the required metadata is unavailable.
 
 Full warning parity and typed-dictionary and mutating-container-method checks

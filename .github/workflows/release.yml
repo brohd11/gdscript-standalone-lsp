@@ -116,9 +116,12 @@ jobs:
               shutil.unpack_archive(archive, temporary)
               package = pathlib.Path(temporary, name)
               executable = package / "bin" / ("gdscript-lsp.exe" if windows else "gdscript-lsp")
+              bundled_apis = sorted(pathlib.Path("data").glob("godot-*-extension-api.json"))
+              if not bundled_apis:
+                  raise RuntimeError("No bundled Godot API metadata in data/")
               required = [
                   executable,
-                  package / "share/gdscript-lsp/godot-4.6-extension-api.json",
+                  *(package / "share/gdscript-lsp" / api.name for api in bundled_apis),
                   package / "share/doc/gdscript-lsp/README.md",
                   package / "share/doc/gdscript-lsp/THIRD_PARTY_NOTICES.md",
               ]

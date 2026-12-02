@@ -65,8 +65,10 @@ normal builds do not require the tree-sitter generator.
   loopback TCP adapters for POSIX and Windows.
 - The separate [Godot consumer](https://github.com/brohd11/godot-gdscript-lsp)
   owns godot-cpp bindings, structural projections, and CodeEdit integration.
-- `data` contains the reduced Godot 4.6 native class
-  baseline.
+- `data` contains the reduced native API snapshots, one per supported Godot
+  minor version (`godot-4.6-extension-api.json`, `godot-4.7-extension-api.json`).
+  Generate one with `godot --headless --dump-extension-api`, then
+  `tools/reduce_extension_api.py extension_api.json data/godot-<major>.<minor>-extension-api.json`.
 
 Indexing uses several passes: scripts are parsed, global/path/UID class
 identities are registered, script constants and qualified aliases are linked,

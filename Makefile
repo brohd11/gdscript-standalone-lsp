@@ -114,8 +114,9 @@ godot-corpus-diff: godot-tests
 install: $(BUILD_DIR)/gdscript-lsp
 	install -d "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/share/gdscript-lsp"
 	install -m755 $(BUILD_DIR)/gdscript-lsp "$(DESTDIR)$(PREFIX)/bin/gdscript-lsp"
-	install -m644 data/godot-4.6-extension-api.json \
-		"$(DESTDIR)$(PREFIX)/share/gdscript-lsp/godot-4.6-extension-api.json"
+	for api in data/godot-*-extension-api.json; do \
+		install -m644 "$$api" "$(DESTDIR)$(PREFIX)/share/gdscript-lsp/$$(basename "$$api")" || exit 1; \
+	done
 
 $(BUILD_DIR)/dump-tree: $(TS_OBJ) $(BUILD_DIR)/tools/dump_tree.o
 	$(CXX) $^ $(LDFLAGS) -o $@

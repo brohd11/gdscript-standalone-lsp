@@ -80,6 +80,11 @@ public:
 	std::shared_ptr<const Document> document_snapshot(const std::string &uri) const;
 
 	const NativeApi &native_api() const { return native_api_; }
+	// The Godot version version-dependent rules follow: see target_godot_version().
+	GodotVersion target_version() const { return target_version_; }
+	// Used in place of project.godot's config/features by the next open(), for API selection
+	// and the target version; for example the running engine's version inside Godot.
+	void set_godot_version(std::optional<GodotVersion> version) { godot_version_override_ = version; }
 	const IndexStats &stats() const { return stats_; }
 	const std::filesystem::path &root() const { return root_; }
 	std::string uri_for_path(const std::filesystem::path &path) const;
@@ -94,6 +99,8 @@ private:
 	friend class AnnotationAnalyzerImpl;
 	std::filesystem::path root_;
 	NativeApi native_api_;
+	GodotVersion target_version_;
+	std::optional<GodotVersion> godot_version_override_;
 	AnnotationRegistry annotation_registry_;
 	IndexStats stats_;
 	mutable std::shared_mutex mutex_;

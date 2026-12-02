@@ -3,8 +3,13 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <fstream>
+#include <map>
+#include <sstream>
 #include <unordered_set>
+
+#include "core/text.hpp"
 
 namespace gdscript_lsp {
 
@@ -318,6 +323,141 @@ std::vector<std::string> NativeApi::global_enum_values(std::string_view enum_nam
 	if (found != global_enums_.end()) result.assign(found->second.begin(), found->second.end());
 	std::sort(result.begin(), result.end());
 	return result;
+}
+
+namespace {
+
+// Parses "<major>.<minor>" with nothing else around it.
+std::optional<std::pair<uint32_t, uint32_t>> parse_major_minor(std::string_view text) {
+	auto dot = text.find('.');
+	if (dot == std::string_view::npos || dot == 0 || dot + 1 == text.size()) return std::nullopt;
+	uint32_t major = 0, minor = 0;
+	auto first = text.substr(0, dot), second = text.substr(dot + 1);
+	auto a = std::from_chars(first.data(), first.data() + first.size(), major);
+	auto b = std::from_chars(second.data(), second.data() + second.size(), minor);
+	if (a.ec != std::errc() || a.ptr != first.data() + first.size()) return std::nullopt;
+	if (b.ec != std::errc() || b.ptr != second.data() + second.size()) return std::nullopt;
+	return std::pair{major, minor};
+}
+
+std::string major_minor(GodotVersion version) {
+	return std::to_string(version.major) + "." + std::to_string(version.minor);
+}
+
+std::string read_text(const std::filesystem::path &path) {
+	std::ifstream stream(path, std::ios::binary);
+	std::ostringstream buffer;
+	buffer << stream.rdbuf();
+	return buffer.str();
+}
+
+} // namespace
+
+std::optional<GodotVersion> project_feature_version(std::string_view project_settings) {
+	std::istringstream stream{std::string(project_settings)};
+	std::string line, section;
+	while (std::getline(stream, line)) {
+		auto clean = trim(line);
+		if (clean.size() >= 2 && clean.front() == '[' && clean.back() == ']') {
+			section = trim(std::string_view(clean).substr(1, clean.size() - 2));
+			continue;
+		}
+		if (section != "application") continue;
+		auto separator = clean.find('=');
+		if (separator == std::string::npos || trim(clean.substr(0, separator)) != "config/features") continue;
+		// PackedStringArray("4.7", "Forward Plus"): the first "<major>.<minor>" string is the version.
+		std::string_view value = clean;
+		value.remove_prefix(separator + 1);
+		for (size_t open = value.find('"'); open != std::string_view::npos; open = value.find('"', open)) {
+			auto close = value.find('"', open + 1);
+			if (close == std::string_view::npos) break;
+			if (auto parsed = parse_major_minor(value.substr(open + 1, close - open - 1))) {
+				return GodotVersion{parsed->first, parsed->second, 0};
+			}
+			open = close + 1;
+		}
+		return std::nullopt;
+	}
+	return std::nullopt;
+}
+
+GodotVersion target_godot_version(std::optional<GodotVersion> project, GodotVersion api_header) {
+	if (!project) return api_header;
+	if (api_header.known() && api_header.major == project->major && api_header.minor == project->minor) return api_header;
+	return *project;
+}
+
+NativeApiSelection select_native_api(const std::filesystem::path &project_root,
+		const std::vector<std::filesystem::path> &extra_dirs, std::optional<GodotVersion> version) {
+	NativeApiSelection result;
+	result.project_version = version ? version : project_feature_version(read_text(project_root / "project.godot"));
+
+	std::error_code error;
+	auto override_path = project_root / ".godot/addons/gdscript_parser/extension_api.json";
+	if (std::filesystem::is_regular_file(override_path, error)) {
+		result.path = override_path;
+		result.reason = NativeApiSelection::Reason::Override;
+		return result;
+	}
+
+	constexpr std::string_view prefix = "godot-", suffix = "-extension-api.json";
+	std::vector<std::filesystem::path> directories = {
+		project_root / "addons/_lib/gdscript_lsp/data", project_root / "data"};
+	directories.insert(directories.end(), extra_dirs.begin(), extra_dirs.end());
+	std::map<std::pair<uint32_t, uint32_t>, std::filesystem::path> bundled;
+	for (const auto &directory : directories) {
+		if (!std::filesystem::is_directory(directory, error)) continue;
+		for (std::filesystem::directory_iterator entry(directory, error), end; !error && entry != end; entry.increment(error)) {
+			auto name = entry->path().filename().string();
+			if (name.size() <= prefix.size() + suffix.size() || !name.starts_with(prefix) || !name.ends_with(suffix)) continue;
+			auto version = parse_major_minor(std::string_view(name).substr(prefix.size(), name.size() - prefix.size() - suffix.size()));
+			if (version && entry->is_regular_file(error)) bundled.try_emplace(*version, entry->path());
+		}
+		error.clear();
+	}
+	if (bundled.empty()) return result;
+
+	auto choose = [&](auto found, NativeApiSelection::Reason reason) {
+		result.path = found->second;
+		result.api_version = {found->first.first, found->first.second, 0};
+		result.reason = reason;
+		return result;
+	};
+	if (result.project_version) {
+		const auto &wanted = *result.project_version;
+		if (auto exact = bundled.find({wanted.major, wanted.minor}); exact != bundled.end()) {
+			return choose(exact, NativeApiSelection::Reason::Exact);
+		}
+		auto older = bundled.end(), newer = bundled.end();
+		for (auto entry = bundled.begin(); entry != bundled.end(); ++entry) {
+			if (entry->first.first != wanted.major) continue;
+			if (entry->first.second < wanted.minor) older = entry;
+			else if (newer == bundled.end()) newer = entry;
+		}
+		if (older != bundled.end()) return choose(older, NativeApiSelection::Reason::Older);
+		if (newer != bundled.end()) return choose(newer, NativeApiSelection::Reason::Newer);
+	}
+	return choose(std::prev(bundled.end()), NativeApiSelection::Reason::Default);
+}
+
+std::string describe(const NativeApiSelection &selection) {
+	using Reason = NativeApiSelection::Reason;
+	std::string project = selection.project_version ? "Godot " + major_minor(*selection.project_version) + " project" : "";
+	std::string bundled = "bundled Godot " + major_minor(selection.api_version) + " API";
+	switch (selection.reason) {
+		case Reason::None: return "no Godot API metadata found";
+		case Reason::Configured: return "using configured API metadata " + selection.path.string();
+		case Reason::Override: return "using project API metadata " + selection.path.string();
+		case Reason::Exact: return project + ": using " + bundled;
+		case Reason::Older:
+		case Reason::Newer:
+			return project + ": using " + bundled + " (" + major_minor(*selection.project_version) + " is not bundled)";
+		case Reason::Default:
+			if (!selection.project_version) return "no Godot version in project.godot: using " + bundled;
+			return project + ": using " + bundled + " (Godot " + std::to_string(selection.project_version->major) +
+				" is not supported)";
+	}
+	return {};
 }
 
 } // namespace gdscript_lsp

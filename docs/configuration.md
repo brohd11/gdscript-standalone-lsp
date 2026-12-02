@@ -62,11 +62,27 @@ The server searches for Godot API metadata in this order:
 
 1. `--api /path/to/extension_api.json`
 2. `GDSCRIPT_LSP_API=/path/to/extension_api.json`
-3. API metadata generated for the target project
-4. The bundled, reduced Godot 4.6 API snapshot
+3. API metadata generated for the target project, at
+   `res://.godot/addons/gdscript_parser/extension_api.json`
+4. A bundled, reduced Godot API snapshot (`godot-<major>.<minor>-extension-api.json`),
+   chosen by the version Godot records in `project.godot`
+   (`[application] config/features=PackedStringArray("4.7", ...)`):
+   - the snapshot with the same major.minor, whatever the patch release
+   - if that minor is not bundled, the closest older one (a 4.8 project uses 4.7), or the
+     oldest one when the project is older than every snapshot
+   - the newest snapshot when the project declares no version, or a different major
 
 A project-specific snapshot can contain APIs provided by its GDExtensions, so
-it takes precedence over the bundled baseline.
+it takes precedence over the bundled ones. Bundled snapshots are looked up in
+`addons/_lib/gdscript_lsp/data` and `data` in the project, then in `data` and
+`share/gdscript-lsp` next to the executable's directory. The server logs its
+choice through `window/logMessage` and on standard error when the session starts.
+
+Version-dependent rules, such as which annotations and warning names exist,
+follow the project's version even when it falls back to an older snapshot. A
+4.8 project therefore accepts annotation names this build does not know yet.
+The selection happens at initialization, so restart the session after
+upgrading a project to another Godot version.
 
 ## Custom requests
 

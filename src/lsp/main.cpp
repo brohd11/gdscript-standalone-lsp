@@ -317,18 +317,15 @@ std::optional<std::filesystem::path> project_from_initialize(const json &params,
 	return roots.front();
 }
 
-std::filesystem::path discover_api(const std::filesystem::path &project, const std::filesystem::path &configured,
+NativeApiSelection discover_api(const std::filesystem::path &project, const std::filesystem::path &configured,
 	const char *executable_path) {
-	if (!configured.empty()) return configured;
+	using Reason = NativeApiSelection::Reason;
+	if (!configured.empty()) return {configured, {}, {}, Reason::Configured};
 	if (const char *environment_api = std::getenv("GDSCRIPT_LSP_API"); environment_api && *environment_api) {
-		return environment_api;
+		return {environment_api, {}, {}, Reason::Configured};
 	}
-	for (const auto &candidate : {
-		project / ".godot/addons/gdscript_parser/extension_api.json",
-		project / "addons/_lib/gdscript_lsp/data/godot-4.6-extension-api.json",
-		project / "data/godot-4.6-extension-api.json"}) {
-		if (std::filesystem::exists(candidate)) return candidate;
-	}
+	// Bundled files next to the executable: <prefix>/data in a build tree, <prefix>/share/gdscript-lsp when installed.
+	std::vector<std::filesystem::path> bundled_dirs;
 	std::error_code error;
 	std::filesystem::path executable = executable_path;
 	if (!executable.has_parent_path()) {
@@ -353,13 +350,11 @@ std::filesystem::path discover_api(const std::filesystem::path &project, const s
 		}
 	}
 	executable = std::filesystem::weakly_canonical(executable, error);
-	if (error) return {};
-	for (const auto &candidate : {
-		executable.parent_path().parent_path() / "data/godot-4.6-extension-api.json",
-		executable.parent_path().parent_path() / "share/gdscript-lsp/godot-4.6-extension-api.json"}) {
-		if (std::filesystem::exists(candidate)) return candidate;
+	if (!error) {
+		auto prefix = executable.parent_path().parent_path();
+		bundled_dirs = {prefix / "data", prefix / "share/gdscript-lsp"};
 	}
-	return {};
+	return select_native_api(project, bundled_dirs);
 }
 
 constexpr std::string_view completion_prefixes = ".(,:=\"'";
@@ -561,15 +556,23 @@ int main(int argc, char **argv) {
 				continue;
 			}
 			auto api = discover_api(*selected_project, configured_api, argv[0]);
-			if (!workspace.open(*selected_project, api, &error)) {
+			if (!workspace.open(*selected_project, api.path, &error)) {
 				respond_error(id, -32603, "could not index Godot project: " + error);
 				continue;
 			}
 			initialized = true;
 			const auto &stats = workspace.stats();
+			auto api_message = describe(api);
+			if (auto header = workspace.native_api().version_info(); header.known() &&
+					(api.reason == NativeApiSelection::Reason::Configured || api.reason == NativeApiSelection::Reason::Override)) {
+				api_message += " (Godot " + header.string() + ")";
+			}
 			std::cerr << "gdscript-lsp: indexed " << stats.document_count << " documents / " << stats.class_count
-					  << " classes in " << stats.elapsed_ms << " ms; syntax errors: " << stats.syntax_error_count << '\n';
+					  << " classes in " << stats.elapsed_ms << " ms; syntax errors: " << stats.syntax_error_count
+					  << "; " << api_message << '\n';
 			respond(id, initialize_result(space_prefix));
+			send({{"jsonrpc", "2.0"}, {"method", "window/logMessage"},
+				{"params", {{"type", 3}, {"message", "gdscript-lsp: " + api_message}}}});
 		} else if (method == "exit") {
 			return shutdown ? 0 : 1;
 		} else if (!initialized) {
