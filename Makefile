@@ -6,10 +6,12 @@ BUILD_DIR ?= build
 GODOT ?= godot
 GODOT_TESTS_DIR ?= $(BUILD_DIR)/godot-tests
 PREFIX ?= /usr/local
+# CMakeLists.txt owns the version.
+LSP_VERSION := $(shell sed -n 's/^project.gdscript-lsp VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
 
 CXXFLAGS ?= -O2 -g
 CXXFLAGS += -std=c++20 -Wall -Wextra -Wpedantic -pthread -MMD -MP -Isrc \
-	-I$(DEPS_DIR)/tree-sitter/lib/include -I$(DEPS_DIR)/json/include
+	-I$(DEPS_DIR)/tree-sitter/lib/include -I$(DEPS_DIR)/json/include -DGDSCRIPT_LSP_VERSION='"$(LSP_VERSION)"'
 CFLAGS ?= -O2 -g
 CFLAGS += -std=c11 -D_DEFAULT_SOURCE -fPIC -I$(DEPS_DIR)/tree-sitter/lib/src \
 	-I$(DEPS_DIR)/tree-sitter/lib/include -I$(DEPS_DIR)/tree-sitter-gdscript/src

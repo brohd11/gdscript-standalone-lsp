@@ -95,8 +95,8 @@ incremental edits.
 Push a version tag on a commit containing the release workflow:
 
 ```sh
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
 Every `v*` tag builds and tests macOS, Linux, and Windows packages, validates the

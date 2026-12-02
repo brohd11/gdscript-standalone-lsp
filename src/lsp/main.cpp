@@ -7,6 +7,10 @@
 
 #include <nlohmann/json.hpp>
 
+#ifndef GDSCRIPT_LSP_VERSION
+#define GDSCRIPT_LSP_VERSION "unknown"
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <charconv>
@@ -376,7 +380,7 @@ json initialize_result(bool space_prefix) {
 			{"diagnosticProvider", {{"identifier", "gdscript-lsp"}, {"interFileDependencies", true},
 				{"workspaceDiagnostics", false}}}
 		}},
-		{"serverInfo", {{"name", "gdscript-lsp"}, {"version", "0.1.0"}}}
+		{"serverInfo", {{"name", "gdscript-lsp"}, {"version", GDSCRIPT_LSP_VERSION}}}
 	};
 }
 
@@ -506,7 +510,7 @@ int main(int argc, char **argv) {
 			tcp_port = static_cast<uint16_t>(parsed);
 		}
 		else if (argument == "--version") {
-			std::cout << "gdscript-lsp 0.1.0 (Godot 4.6)\n";
+			std::cout << "gdscript-lsp " GDSCRIPT_LSP_VERSION "\n";
 			return 0;
 		}
 	}

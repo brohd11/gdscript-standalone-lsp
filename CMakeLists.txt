@@ -4,7 +4,7 @@ if(POLICY CMP0091)
   cmake_policy(SET CMP0091 NEW)
 endif()
 
-project(gdscript-lsp VERSION 0.1.0 LANGUAGES C CXX)
+project(gdscript-lsp VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -94,6 +94,7 @@ file(GLOB GDSCRIPT_LSP_SERVER_SOURCES CONFIGURE_DEPENDS
 )
 add_executable(gdscript-lsp ${GDSCRIPT_LSP_SERVER_SOURCES})
 target_link_libraries(gdscript-lsp PRIVATE gdscript-lsp-core Threads::Threads)
+target_compile_definitions(gdscript-lsp PRIVATE GDSCRIPT_LSP_VERSION="${PROJECT_VERSION}")
 if(WIN32)
   target_link_libraries(gdscript-lsp PRIVATE ws2_32)
 endif()

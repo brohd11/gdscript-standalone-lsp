@@ -68,8 +68,10 @@ diagnostic codes use kebab-case.
 ## Compatibility
 
 Godot 4.6 and 4.7 are supported, and conformance is tested against Godot's own
-GDScript test suite for 4.6.3 and 4.7.2, with no remaining diagnostic gaps
-under the corpus comparison rules (see `tests/conformance`). The target
+GDScript test suite for 4.6.3 and 4.7.2 (see `tests/conformance`). Diagnostics
+have no remaining gaps under the corpus comparison rules. Completion matches 75
+of 127 cases for each version: most differences are expected names that are not
+suggested, concentrated in `get_node` paths and enum values in dictionaries. The target
 version comes from the project's `project.godot`; see
 [native API selection](configuration.md#native-api-selection). Newer, unmodeled
 versions validate known annotations while accepting unknown annotation names. Older reduced API snapshots load conservatively and

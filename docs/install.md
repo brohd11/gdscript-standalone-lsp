@@ -20,8 +20,8 @@ irm https://raw.githubusercontent.com/brohd11/gdscript-standalone-lsp/main/insta
 The installers verify the release checksum and place the bundled Godot API
 metadata and documentation under `~/.local/share`.
 
-Set `VERSION=v0.1.0` in the Unix environment or
-`$env:VERSION = 'v0.1.0'` in PowerShell to install a specific release. Set
+Set `VERSION=v0.3.0` in the Unix environment or
+`$env:VERSION = 'v0.3.0'` in PowerShell to install a specific release. Set
 `BIN_DIR` to change the executable directory; its parent becomes the install
 prefix.
 

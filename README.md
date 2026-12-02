@@ -9,7 +9,9 @@ document symbols, and diagnostics.
 Along with the standalone nature, some custom completions are included. For example, better enum suggestions.
 
 Diagnostics and completion are tested against Godot's own GDScript test suite for 4.6 and 4.7.
-Both pinned diagnostic corpora pass completely; exact message wording remains report-only.
+Diagnostics match every case in both pinned corpora; differences in exact message wording are reported but do not fail the run.
+Completion matches 75 of the 127 completion cases for each version; the remaining
+differences are tracked in `tests/conformance/gaps`.
 An optional bridge can use Godot itself for diagnostics
 while keeping the extended completions.
 
