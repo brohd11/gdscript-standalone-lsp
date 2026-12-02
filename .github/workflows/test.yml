@@ -59,3 +59,11 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build-cmake -C Release --output-on-failure --timeout 300
+
+      # The corpus results do not depend on the platform, so one runner checks them.
+      - name: Godot corpus conformance
+        if: matrix.target == 'linux-x64'
+        run: |
+          tools/fetch_godot_tests.sh build/godot-tests all
+          python3 tests/conformance/godot_corpus.py build-cmake/bin/gdscript-lsp --corpus-dir build/godot-tests
+          python3 tests/conformance/godot_completion.py build-cmake/bin/gdscript-lsp --corpus-dir build/godot-tests

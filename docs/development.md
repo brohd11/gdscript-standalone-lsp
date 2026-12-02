@@ -28,6 +28,19 @@ make test-conformance GODOT=/path/to/godot
 The conformance tests use temporary projects and do not run the test scripts or
 launch the debugger.
 
+Check diagnostics and completion against Godot's own GDScript test corpus for
+every supported version (4.6, 4.7 and 4.8) with:
+
+```sh
+make test-godot-corpus
+make test-godot-completion
+```
+
+These fetch pinned corpora on first use and need no Godot executable. Known
+differences are tracked per version in `tests/conformance/gaps`. See
+[`tests/conformance/README.md`](../tests/conformance/README.md) for the
+comparison rules and how to add a Godot version.
+
 Run `make benchmark-completion` for cold and cached outline, warm completion,
 body-edit, incomplete member-chain, and declaration-edit latency distributions.
 Set `BENCHMARK_PROJECT=.` to measure this repository at project scale. The

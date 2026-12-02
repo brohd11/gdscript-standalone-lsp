@@ -4,6 +4,7 @@ AR ?= ar
 DEPS_DIR ?= .deps
 BUILD_DIR ?= build
 GODOT ?= godot
+GODOT_TESTS_DIR ?= $(BUILD_DIR)/godot-tests
 PREFIX ?= /usr/local
 
 CXXFLAGS ?= -O2 -g
@@ -25,7 +26,8 @@ DEPFILES := $(CORE_OBJ:.o=.d) $(LSP_OBJ:.o=.d) $(BUILD_DIR)/tests/core_tests.d \
 
 -include $(DEPFILES)
 
-.PHONY: all deps test benchmark-completion test-conformance test-diagnostics test-engine-bridge test-engine-bridge-godot install clean dump-tree
+.PHONY: all deps test benchmark-completion test-conformance test-diagnostics test-engine-bridge test-engine-bridge-godot install clean dump-tree \
+	godot-tests test-godot-corpus test-godot-completion godot-corpus-diff
 all: $(BUILD_DIR)/gdscript-lsp
 
 deps:
@@ -91,6 +93,23 @@ test-diagnostics: $(BUILD_DIR)/gdscript-lsp
 test-conformance: $(BUILD_DIR)/gdscript-lsp
 	python3 tests/diagnostics/oracle.py $(BUILD_DIR)/gdscript-lsp "$(GODOT)"
 	python3 tests/diagnostics/parse_errors.py $(BUILD_DIR)/gdscript-lsp --godot "$(GODOT)"
+
+# Godot's own GDScript test corpus, one pinned checkout per version in
+# tests/conformance/versions.json. VERSION=4.7 selects one; the default is all.
+godot-tests:
+	@tools/fetch_godot_tests.sh "$(GODOT_TESTS_DIR)" "$(or $(VERSION),all)"
+
+test-godot-corpus: $(BUILD_DIR)/gdscript-lsp godot-tests
+	python3 tests/conformance/godot_corpus.py $(BUILD_DIR)/gdscript-lsp \
+		--version "$(or $(VERSION),all)" --corpus-dir "$(GODOT_TESTS_DIR)" $(ARGS)
+
+test-godot-completion: $(BUILD_DIR)/gdscript-lsp godot-tests
+	python3 tests/conformance/godot_completion.py $(BUILD_DIR)/gdscript-lsp \
+		--version "$(or $(VERSION),all)" --corpus-dir "$(GODOT_TESTS_DIR)" $(ARGS)
+
+godot-corpus-diff: godot-tests
+	@test -n "$(OLD)" -a -n "$(NEW)" || (echo "usage: make godot-corpus-diff OLD=4.7 NEW=4.8" && exit 2)
+	python3 tools/godot_corpus_diff.py "$(OLD)" "$(NEW)" --corpus-dir "$(GODOT_TESTS_DIR)" $(ARGS)
 
 install: $(BUILD_DIR)/gdscript-lsp
 	install -d "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/share/gdscript-lsp"

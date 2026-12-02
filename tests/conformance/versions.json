@@ -1,0 +1,31 @@
+{
+	"repository": "https://github.com/godotengine/godot.git",
+	"corpus_path": "modules/gdscript/tests/scripts",
+	"reference_files": [
+		"modules/gdscript/gdscript_warning.cpp",
+		"modules/gdscript/tests/gdscript_test_runner.cpp"
+	],
+	"versions": {
+		"4.6": {
+			"ref": "4.6.3-stable",
+			"commit": "35e80b3a8822a9df9be390814b62f44c0a9c69e8",
+			"version": "4.6.3",
+			"api": "data/godot-4.6-extension-api.json",
+			"blocking": true
+		},
+		"4.7": {
+			"ref": "4.7.2-stable",
+			"commit": "ed1daf0bf001b61586d9930840f2f1394092c079",
+			"version": "4.7.2",
+			"api": "data/godot-4.7-extension-api.json",
+			"blocking": true
+		},
+		"4.8": {
+			"ref": "master",
+			"commit": "40be60ed71f431c4907e4e3f82607fd2d62f4387",
+			"version": "4.8.0",
+			"api": "data/godot-4.8-extension-api.json",
+			"blocking": false
+		}
+	}
+}

@@ -1,7 +1,9 @@
 # Diagnostics tests
 
-This directory is the single home for diagnostic regressions and Godot
-conformance data.
+This directory holds diagnostic regressions and hand-built Godot conformance data.
+The main conformance check is now Godot's own test corpus, run per supported
+version from [`tests/conformance`](../conformance/README.md). The cases here
+cover what that corpus does not.
 
 - `cases.json` and `cases.py` assert exact LSP diagnostic sets for isolated
   parser, semantic, warning, range, and overlay cases.

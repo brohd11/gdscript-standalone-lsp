@@ -29,8 +29,8 @@ def read_packet(stream):
 
 
 class Client:
-    def __init__(self, binary, root, engine=None, arguments=()):
-        self.process = subprocess.Popen([str(binary), '--api', str(API), *arguments], stdin=subprocess.PIPE,
+    def __init__(self, binary, root, engine=None, arguments=(), api=API, options=None):
+        self.process = subprocess.Popen([str(binary), '--api', str(api), *arguments], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.messages = queue.Queue()
         self.backlog = []
@@ -45,9 +45,15 @@ class Client:
             except (EOFError, OSError) as error:
                 self.messages.put(error)
         threading.Thread(target=reader, daemon=True).start()
-        options = {'gdscriptLsp': {'diagnostics': {'pollIntervalMs': 0}}}
+        settings = {'diagnostics': {'pollIntervalMs': 0}}
         if engine:
-            options['gdscriptLsp']['diagnostics']['engine'] = engine
+            settings['diagnostics']['engine'] = engine
+        for key, value in (options or {}).items():
+            if isinstance(value, dict) and isinstance(settings.get(key), dict):
+                settings[key] = {**settings[key], **value}
+            else:
+                settings[key] = value
+        options = {'gdscriptLsp': settings}
         self.request('initialize', {'rootUri': root.as_uri(), 'initializationOptions': options})
         self.send('initialized', {})
 

@@ -108,8 +108,14 @@ int main() {
 			expect(annotations.find(name) != nullptr, std::string("annotation registered: ") + name);
 		}
 		expect(annotations.strict_unknown_names(), "Godot 4.6 annotation names are checked strictly");
-		expect(!build_annotation_registry({4, 7, 0}).strict_unknown_names(),
+		expect(build_annotation_registry({4, 7, 2}).strict_unknown_names(),
+			"Godot 4.7 annotation names are checked strictly");
+		expect(!build_annotation_registry({4, 8, 0}).strict_unknown_names(),
 			"future annotation names use conservative validation");
+		expect(!annotations.valid_warning("confusable_temporary_modification"),
+			"Godot 4.6.3 does not know CONFUSABLE_TEMPORARY_MODIFICATION");
+		expect(build_annotation_registry({4, 7, 0}).valid_warning("confusable_temporary_modification"),
+			"Godot 4.7 adds CONFUSABLE_TEMPORARY_MODIFICATION");
 		expect(build_annotation_registry({}).target_version() == GodotVersion{4, 6, 3},
 			"missing API version defaults to the 4.6.3 annotation baseline");
 		NativeApi complete_api;
@@ -132,7 +138,7 @@ int main() {
 		}
 		{
 			std::ofstream stream(future_fixture / "extension_api.json");
-			stream << R"({"header":{"version_major":4,"version_minor":7,"version_patch":0},
+			stream << R"({"header":{"version_major":4,"version_minor":8,"version_patch":0},
 				"classes":[{"name":"Object"},{"name":"RefCounted","inherits":"Object"}]})";
 		}
 		{

@@ -85,11 +85,17 @@ void add_4_6_3_annotations(AnnotationRegistry &registry) {
 		"assert_always_false", "integer_division", "narrowing_conversion", "int_as_enum_without_cast",
 		"int_as_enum_without_match", "enum_variable_without_default", "confusable_identifier",
 		"confusable_local_declaration", "confusable_local_usage", "confusable_capture_reassignment",
-		"confusable_temporary_modification", "inference_on_variant", "native_method_override",
+		"inference_on_variant", "native_method_override",
 		"get_node_default_without_onready", "onready_with_export", "empty_file", "deprecated_keyword",
 		"property_used_as_function", "constant_used_as_function", "function_used_as_property"}) {
 		registry.define_warning(name);
 	}
+}
+
+// Godot 4.7.2: the annotation registry is unchanged from 4.6.3 (gdscript_parser.cpp);
+// gdscript_warning.cpp adds one warning name.
+void apply_4_7_0_annotations(AnnotationRegistry &registry) {
+	registry.define_warning("confusable_temporary_modification");
 }
 
 } // namespace
@@ -126,10 +132,14 @@ AnnotationRegistry build_annotation_registry(GodotVersion target) {
 	add_4_6_3_annotations(result);
 
 	// Add forward deltas here in ascending order. A delta may add, erase, or
-	// replace both annotation specifications and warning names.
-	// if (target >= GodotVersion{4, 7, 0}) apply_4_7_0_annotations(result);
+	// replace both annotation specifications and warning names. Each delta is
+	// checked against that version's gdscript_parser.cpp and gdscript_warning.cpp.
+	if (target >= GodotVersion{4, 7, 0}) apply_4_7_0_annotations(result);
 
-	result.strict_unknown_names_ = target.major == 4 && target.minor == 6;
+	// Unknown names are errors only for versions whose registry has been checked;
+	// a newer target may have annotations this build does not know yet.
+	const auto newest = result.newest_known_version_;
+	result.strict_unknown_names_ = target.major == newest.major && target.minor <= newest.minor;
 	return result;
 }
 

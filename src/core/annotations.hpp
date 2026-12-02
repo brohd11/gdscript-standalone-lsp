@@ -72,7 +72,7 @@ private:
 	std::unordered_map<std::string, AnnotationSpec> annotations_;
 	std::unordered_set<std::string> warning_names_;
 	GodotVersion target_version_;
-	GodotVersion newest_known_version_{4, 6, 3};
+	GodotVersion newest_known_version_{4, 7, 2};
 	bool strict_unknown_names_ = true;
 };
 
