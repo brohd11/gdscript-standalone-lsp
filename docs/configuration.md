@@ -68,7 +68,7 @@ The server searches for Godot API metadata in this order:
    chosen by the version Godot records in `project.godot`
    (`[application] config/features=PackedStringArray("4.7", ...)`):
    - the snapshot with the same major.minor, whatever the patch release
-   - if that minor is not bundled, the closest older one (a 4.8 project uses 4.7), or the
+   - if that minor is not bundled, the closest older one (a 4.9 project uses 4.8), or the
      oldest one when the project is older than every snapshot
    - the newest snapshot when the project declares no version, or a different major
 
@@ -79,8 +79,9 @@ it takes precedence over the bundled ones. Bundled snapshots are looked up in
 choice through `window/logMessage` and on standard error when the session starts.
 
 Version-dependent rules, such as which annotations and warning names exist,
-follow the project's version even when it falls back to an older snapshot. A
-4.8 project therefore accepts annotation names this build does not know yet.
+follow the project's version even when it falls back to an older snapshot.
+Annotation names are checked through 4.8. Projects targeting newer versions
+accept unknown annotation names.
 The selection happens at initialization, so restart the session after
 upgrading a project to another Godot version.
 

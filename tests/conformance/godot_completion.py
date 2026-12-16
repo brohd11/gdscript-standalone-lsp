@@ -26,7 +26,7 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from godot_corpus import (  # noqa: E402
-    Client, add_common_arguments, locate_corpus, prepare_workspace, resolve_api, run_selected,
+    Client, add_common_arguments, godot_warning_names, locate_corpus, prepare_workspace, resolve_api, run_selected,
 )
 
 CARET = '➡'
@@ -135,15 +135,15 @@ def evaluate(config, items):
 
 
 def run_version(binary, minor, entry, corpus_dir, args):
-    checkout, corpus = locate_corpus(minor, corpus_dir)
-    api = resolve_api(minor, entry)
+    checkout, corpus = locate_corpus(minor, entry, corpus_dir)
+    api = resolve_api(minor, entry, writing_gaps=args.write_gaps)
     cases, skipped = collect_cases(corpus)
     if args.filter:
         cases = [case for case in cases if args.filter in case[0]]
 
     results = {}
     with tempfile.TemporaryDirectory(prefix=f'godot-completion-{minor}-') as temporary:
-        workspace = prepare_workspace(temporary, checkout, corpus)
+        workspace = prepare_workspace(temporary, corpus, minor, godot_warning_names(checkout))
         client = Client(binary, workspace, api=api)
         try:
             for path, config in cases:

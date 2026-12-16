@@ -110,7 +110,12 @@ int main() {
 		expect(annotations.strict_unknown_names(), "Godot 4.6 annotation names are checked strictly");
 		expect(build_annotation_registry({4, 7, 2}).strict_unknown_names(),
 			"Godot 4.7 annotation names are checked strictly");
-		expect(!build_annotation_registry({4, 8, 0}).strict_unknown_names(),
+	auto annotations_4_8 = build_annotation_registry({4, 8, 0});
+	expect(annotations_4_8.strict_unknown_names(), "Godot 4.8 annotation names are checked strictly");
+	expect(annotations_4_8.valid_warning("onready_with_cast"), "Godot 4.8 knows ONREADY_WITH_CAST");
+	expect(!build_annotation_registry({4, 7, 2}).valid_warning("onready_with_cast"),
+			"Godot 4.7 does not know ONREADY_WITH_CAST");
+	expect(!build_annotation_registry({4, 9, 0}).strict_unknown_names(),
 			"future annotation names use conservative validation");
 		expect(!annotations.valid_warning("confusable_temporary_modification"),
 			"Godot 4.6.3 does not know CONFUSABLE_TEMPORARY_MODIFICATION");
@@ -138,7 +143,7 @@ int main() {
 		}
 		{
 			std::ofstream stream(future_fixture / "extension_api.json");
-			stream << R"({"header":{"version_major":4,"version_minor":8,"version_patch":0},
+			stream << R"({"header":{"version_major":4,"version_minor":9,"version_patch":0},
 				"classes":[{"name":"Object"},{"name":"RefCounted","inherits":"Object"}]})";
 		}
 		{
@@ -200,8 +205,9 @@ int main() {
 		auto shared = selection_root / "share";
 		write(project / "data/godot-4.6-extension-api.json", stub_api(6, 3));
 		write(project / "data/godot-4.7-extension-api.json", stub_api(7, 2));
+		write(project / "data/godot-4.8-extension-api.json", stub_api(8, 0));
 		write(project / "data/notes.json", "{}");
-		write(project / "main.gd", "@annotation_added_after_4_7\nfunc test() -> void:\n\tpass\n");
+		write(project / "main.gd", "@annotation_added_after_4_8\nfunc test() -> void:\n\tpass\n");
 		auto select_for = [&](const std::string &features, std::vector<std::filesystem::path> extra = {}) {
 			write(project / "project.godot", features.empty() ? "[application]\n" :
 				"[application]\nconfig/features=PackedStringArray(" + features + ")\n");
@@ -215,16 +221,19 @@ int main() {
 		expect(selected.reason == Reason::Exact && selected.path.filename() == "godot-4.6-extension-api.json",
 			"a 4.6 project uses the bundled 4.6 API: " + describe(selected));
 		selected = select_for("\"4.8\"");
-		expect(selected.reason == Reason::Older && selected.api_version == GodotVersion{4, 7, 0},
+		expect(selected.reason == Reason::Exact && selected.path.filename() == "godot-4.8-extension-api.json",
+			"a 4.8 project uses the bundled 4.8 API: " + describe(selected));
+		selected = select_for("\"4.9\"");
+		expect(selected.reason == Reason::Older && selected.api_version == GodotVersion{4, 8, 0},
 			"an unbundled newer minor uses the closest older API: " + describe(selected));
 		selected = select_for("\"4.5\"");
 		expect(selected.reason == Reason::Newer && selected.api_version == GodotVersion{4, 6, 0},
 			"a minor older than every bundled API uses the oldest: " + describe(selected));
 		selected = select_for("");
-		expect(selected.reason == Reason::Default && selected.api_version == GodotVersion{4, 7, 0},
+		expect(selected.reason == Reason::Default && selected.api_version == GodotVersion{4, 8, 0},
 			"no project version uses the newest API: " + describe(selected));
 		selected = select_for("\"3.5\"");
-		expect(selected.reason == Reason::Default && selected.api_version == GodotVersion{4, 7, 0},
+		expect(selected.reason == Reason::Default && selected.api_version == GodotVersion{4, 8, 0},
 			"another major uses the newest API: " + describe(selected));
 
 		std::filesystem::remove(project / "data/godot-4.7-extension-api.json");
@@ -233,17 +242,21 @@ int main() {
 		expect(selected.reason == Reason::Exact && selected.path == shared / "godot-4.7-extension-api.json",
 			"a matching API in an extra directory beats an older one in the project: " + describe(selected));
 
-		// Workspace: a 4.8 project opens on the 4.7 file and targets 4.8, so unknown annotations stay lenient.
+		// A 4.9 project targets 4.9 even when it loads the 4.8 API.
 		write(project / "data/godot-4.7-extension-api.json", stub_api(7, 2));
-		select_for("\"4.8\"");
+		select_for("\"4.9\"");
 		Workspace selection_workspace;
 		expect(selection_workspace.open(project, {}, &error), "API selection workspace opens: " + error);
-		expect(selection_workspace.native_api().version_info() == GodotVersion{4, 7, 2},
-			"a 4.8 project loads the 4.7 API");
-		expect(selection_workspace.target_version() == GodotVersion{4, 8, 0}, "a 4.8 project targets 4.8");
+		expect(selection_workspace.native_api().version_info() == GodotVersion{4, 8, 0},
+			"a 4.9 project loads the 4.8 API");
+		expect(selection_workspace.target_version() == GodotVersion{4, 9, 0}, "a 4.9 project targets 4.9");
 		auto selection_uri = selection_workspace.uri_for_path(project / "main.gd");
 		expect(selection_workspace.diagnostics(selection_uri).empty(),
-			"a 4.8 target accepts annotations newer than 4.7");
+			"a 4.9 target accepts unknown annotations");
+		select_for("\"4.8\"");
+		expect(selection_workspace.open(project, {}, &error), "4.8 API selection workspace opens: " + error);
+		expect(selection_workspace.target_version() == GodotVersion{4, 8, 0}, "a 4.8 project targets 4.8");
+		expect(!selection_workspace.diagnostics(selection_uri).empty(), "a 4.8 target rejects unknown annotations");
 		select_for("\"4.7\"");
 		expect(selection_workspace.open(project, {}, &error), "API selection workspace reopens: " + error);
 		expect(selection_workspace.target_version() == GodotVersion{4, 7, 2}, "a 4.7 project targets 4.7.2");
@@ -254,11 +267,11 @@ int main() {
 		selected = select_native_api(project, {}, GodotVersion{4, 6, 3});
 		expect(selected.reason == Reason::Exact && selected.api_version == GodotVersion{4, 6, 0},
 			"a version override selects its own API over config/features: " + describe(selected));
-		selection_workspace.set_godot_version(GodotVersion{4, 8, 0});
+		selection_workspace.set_godot_version(GodotVersion{4, 9, 0});
 		expect(selection_workspace.open(project, {}, &error), "overridden workspace opens: " + error);
-		expect(selection_workspace.native_api().version_info() == GodotVersion{4, 7, 2} &&
-			selection_workspace.target_version() == GodotVersion{4, 8, 0},
-			"a 4.8 override loads the 4.7 API and targets 4.8");
+		expect(selection_workspace.native_api().version_info() == GodotVersion{4, 8, 0} &&
+			selection_workspace.target_version() == GodotVersion{4, 9, 0},
+			"a 4.9 override loads the 4.8 API and targets 4.9");
 		selection_workspace.set_godot_version(std::nullopt);
 
 		write(project / ".godot/addons/gdscript_parser/extension_api.json", stub_api(6, 3));

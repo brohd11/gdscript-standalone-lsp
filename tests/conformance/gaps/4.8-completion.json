@@ -1,5 +1,5 @@
 {
-	"godot_ref": "master",
+	"godot_ref": "4.8-stable",
 	"note": "Known differences from the Godot corpus. Fill in a reason when a gap is deliberate.",
 	"cases": {
 		"completion/argument_options/connect.gd": {"kinds": ["missing-include"], "reason": ""},

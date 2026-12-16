@@ -88,9 +88,10 @@ The pinned 4.6/4.7 corpora match completely under the documented comparison
 rules. This establishes parity for those fixtures, rather than every possible
 trigger of each warning.
 
-UNTYPED_DECLARATION, INFERRED_DECLARATION, and REDUNDANT_STATIC_UNLOAD remain
-deferred. Godot's corpus runner disables the first two; its remaining fixtures
-suppress REDUNDANT_STATIC_UNLOAD. Corpus parity does not establish their support.
+UNTYPED_DECLARATION, INFERRED_DECLARATION, REDUNDANT_STATIC_UNLOAD, and
+ONREADY_WITH_CAST (Godot 4.8+) remain deferred. Godot's corpus runner enables
+the first two only for scripts with an explicit opt-in comment. The pinned
+4.6 and 4.7 fixtures suppress REDUNDANT_STATIC_UNLOAD.
 
 CONFUSABLE_IDENTIFIER uses a portable Unicode 16 ASCII skeleton table for mixed
 ASCII/non-ASCII identifiers. This covers the corpus; it does not reproduce every

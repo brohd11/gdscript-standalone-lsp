@@ -1,6 +1,6 @@
 # Standalone GDScript language server
 
-An experimental language server for Godot 4.6 and 4.7 GDScript. It indexes projects
+An experimental language server for Godot 4.6 through 4.8 GDScript. It indexes projects
 directly from disk, so the Godot editor does not need to be running.
 
 It provides completion, signature help, hover information, go to definition,
@@ -8,14 +8,13 @@ document symbols, and diagnostics.
 
 Along with the standalone nature, some custom completions are included. For example, better enum suggestions.
 
-Diagnostics and completion are tested against Godot's own GDScript test suite for 4.6 and 4.7.
-Diagnostics match every case in both pinned corpora; differences in exact message wording are reported but do not fail the run.
-Completion matches 75 of the 127 completion cases for each version; the remaining
-differences are tracked in `tests/conformance/gaps`.
+CI checks diagnostics and completion against Godot's own GDScript test suites for
+4.6, 4.7, and 4.8. The [conformance results](tests/conformance/README.md#gap-files)
+track the known gaps for each release.
 An optional bridge can use Godot itself for diagnostics
 while keeping the extended completions.
 
-The Godot API is bundled for 4.6 and 4.7 and chosen from the project's version in `project.godot`.
+The Godot API is bundled for 4.6 through 4.8 and chosen from the project's version in `project.godot`.
 Other versions use the nearest bundled API. For an exact match, or to include GDExtension APIs,
 generate the extension_api via Godot and place the file at:
 `res://.godot/addons/gdscript_parser/extension_api.json`

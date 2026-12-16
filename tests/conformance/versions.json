@@ -21,11 +21,11 @@
 			"blocking": true
 		},
 		"4.8": {
-			"ref": "master",
-			"commit": "40be60ed71f431c4907e4e3f82607fd2d62f4387",
+			"ref": "4.8-stable",
+			"commit": "6b1d9928daae3867beddb1110a99468b4b09cf34",
 			"version": "4.8.0",
 			"api": "data/godot-4.8-extension-api.json",
-			"blocking": false
+			"blocking": true
 		}
 	}
 }

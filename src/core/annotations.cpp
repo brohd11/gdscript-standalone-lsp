@@ -98,6 +98,11 @@ void apply_4_7_0_annotations(AnnotationRegistry &registry) {
 	registry.define_warning("confusable_temporary_modification");
 }
 
+// Godot 4.8 adds ONREADY_WITH_CAST without changing the annotation definitions.
+void apply_4_8_0_annotations(AnnotationRegistry &registry) {
+	registry.define_warning("onready_with_cast");
+}
+
 } // namespace
 
 const AnnotationSpec *AnnotationRegistry::find(std::string_view name) const {
@@ -135,6 +140,7 @@ AnnotationRegistry build_annotation_registry(GodotVersion target) {
 	// replace both annotation specifications and warning names. Each delta is
 	// checked against that version's gdscript_parser.cpp and gdscript_warning.cpp.
 	if (target >= GodotVersion{4, 7, 0}) apply_4_7_0_annotations(result);
+	if (target >= GodotVersion{4, 8, 0}) apply_4_8_0_annotations(result);
 
 	// Unknown names are errors only for versions whose registry has been checked;
 	// a newer target may have annotations this build does not know yet.

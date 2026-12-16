@@ -24,6 +24,7 @@ import json
 import pathlib
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -36,9 +37,8 @@ MANIFEST = ROOT / 'tests/conformance/versions.json'
 GAPS_DIR = ROOT / 'tests/conformance/gaps'
 DEFAULT_CORPUS_DIR = ROOT / 'build/godot-tests'
 SUITES = ('parser', 'analyzer', 'runtime')
-# Godot's runner turns every warning on at WARN except these two
-# (gdscript_test_runner.cpp, "Set all warning levels to Warn").
-RUNNER_DISABLED_WARNINGS = {'UNTYPED_DECLARATION', 'INFERRED_DECLARATION'}
+# Godot's runner enables these warnings only for scripts that opt in.
+OPT_IN_WARNINGS = ('UNTYPED_DECLARATION', 'INFERRED_DECLARATION')
 ERROR_LINE = re.compile(r'^>> ERROR at line (\d+): (.*)$')
 WARNING_LINE = re.compile(r'^~~ WARNING at line (\d+): \((\w+)\) (.*)$')
 # Statuses whose output includes warnings: analysis succeeded.
@@ -57,11 +57,22 @@ def godot_warning_names(checkout):
     return re.findall(r'"([A-Z0-9_]+)"', table)
 
 
-def project_settings(original, warnings):
-    lines = [original.rstrip(), '', '[debug]', '', 'gdscript/warnings/enable=true',
+def project_settings(original, minor, warnings, enabled_warnings):
+    features = f'config/features=PackedStringArray("{minor}")'
+
+    def set_features(match):
+        header, body = match.groups()
+        body, replacements = re.subn(r'(?m)^[ \t]*config/features[ \t]*=.*$', features, body, count=1)
+        return header + (body if replacements else features + '\n' + body)
+
+    versioned, sections = re.subn(r'(?ms)^(\[application\][ \t]*\n)(.*?)(?=^\[|\Z)',
+                                  set_features, original, count=1)
+    if not sections:
+        versioned = original.rstrip() + '\n\n[application]\n' + features
+    lines = [versioned.rstrip(), '', '[debug]', '', 'gdscript/warnings/enable=true',
              'gdscript/warnings/directory_rules={}']
     for name in warnings:
-        level = 0 if name in RUNNER_DISABLED_WARNINGS else 1
+        level = int(name not in OPT_IN_WARNINGS or name in enabled_warnings)
         lines.append(f'gdscript/warnings/{name.lower()}={level}')
     return '\n'.join(lines) + '\n'
 
@@ -157,19 +168,32 @@ def evaluate(expected, diagnostics, godot_warnings):
     return sorted(kinds), mismatches, details
 
 
-def locate_corpus(minor, corpus_dir):
+def locate_corpus(minor, entry, corpus_dir):
     checkout = corpus_dir / minor
     corpus = checkout / load_manifest()['corpus_path']
     if not corpus.is_dir():
         raise SystemExit(f'{minor}: corpus not found at {corpus}; run `make godot-tests`')
+    if (checkout / '.git').exists():
+        head = subprocess.run(['git', '-C', str(checkout), 'rev-parse', 'HEAD'],
+                              capture_output=True, text=True)
+        if head.returncode or head.stdout.strip() != entry['commit']:
+            raise SystemExit(f"{minor}: corpus checkout does not match {entry['ref']}; "
+                             f"run `make godot-tests VERSION={minor}`")
     return checkout, corpus
 
 
-def resolve_api(minor, entry):
-    """The version's bundled native API, or the closest older bundled one until it exists."""
+def resolve_api(minor, entry, *, writing_gaps=False):
+    """Use the pinned API, with fallback for informational runs only."""
     api = ROOT / entry['api']
-    if api.exists():
+    if api.is_file():
+        header = json.loads(api.read_text(encoding='utf-8'))['header']
+        version = '.'.join(str(header.get(f'version_{part}')) for part in ('major', 'minor', 'patch'))
+        if version != entry['version'] or (entry['ref'].endswith('-stable') and header.get('version_status') != 'stable'):
+            raise SystemExit(f"{minor}: {entry['api']} must contain the API for {entry['ref']}")
         return api
+    if entry.get('blocking', True) or writing_gaps:
+        raise SystemExit(f"{minor}: missing {entry['api']} for {entry['ref']}")
+
     def key(version):
         return tuple(int(part) for part in version.split('.'))
     older = [(key(other), ROOT / value['api']) for other, value in load_manifest()['versions'].items()
@@ -181,41 +205,49 @@ def resolve_api(minor, entry):
     return fallback
 
 
-def prepare_workspace(temporary, checkout, corpus):
+def prepare_workspace(temporary, corpus, minor, warnings, enabled_warnings=()):
     """Copy the corpus and enable warnings the way Godot's test runner does."""
     workspace = pathlib.Path(temporary).resolve() / 'scripts'
     shutil.copytree(corpus, workspace)
     project = workspace / 'project.godot'
-    project.write_text(project_settings(project.read_text(encoding='utf-8'), godot_warning_names(checkout)),
+    project.write_text(project_settings(project.read_text(encoding='utf-8'), minor, warnings, enabled_warnings),
                        encoding='utf-8')
     return workspace
 
 
 def run_version(binary, minor, entry, corpus_dir, args):
-    checkout, corpus = locate_corpus(minor, corpus_dir)
-    api = resolve_api(minor, entry)
-    godot_warnings = set(godot_warning_names(checkout))
+    checkout, corpus = locate_corpus(minor, entry, corpus_dir)
+    api = resolve_api(minor, entry, writing_gaps=args.write_gaps)
+    warnings = godot_warning_names(checkout)
+    godot_warnings = set(warnings)
     cases, skipped = collect_cases(corpus)
     if args.filter:
         cases = [case for case in cases if args.filter in case[0]]
 
+    groups = collections.defaultdict(list)
+    for path, expected in cases:
+        source = (corpus / path).read_text(encoding='utf-8')
+        enabled = tuple(name for name in OPT_IN_WARNINGS if f'# enable {name}' in source)
+        groups[enabled].append((path, expected))
+
     results = {}
     message_mismatches = 0
-    with tempfile.TemporaryDirectory(prefix=f'godot-corpus-{minor}-') as temporary:
-        workspace = prepare_workspace(temporary, checkout, corpus)
-        client = Client(binary, workspace, api=api)
-        try:
-            for path, expected in cases:
-                uri = (workspace / path).as_uri()
-                diagnostics = client.request('textDocument/diagnostic', {'textDocument': {'uri': uri}}, timeout=30)['items']
-                kinds, mismatches, details = evaluate(expected, diagnostics, godot_warnings)
-                message_mismatches += bool(mismatches)
-                if args.strict_messages and mismatches:
-                    kinds = sorted({*kinds, 'message'})
-                    details = details + [f'  {m}' for m in mismatches]
-                results[path] = {'status': expected['status'], 'kinds': kinds, 'details': details}
-        finally:
-            client.close()
+    for enabled, group in groups.items():
+        with tempfile.TemporaryDirectory(prefix=f'godot-corpus-{minor}-') as temporary:
+            workspace = prepare_workspace(temporary, corpus, minor, warnings, enabled)
+            client = Client(binary, workspace, api=api)
+            try:
+                for path, expected in group:
+                    uri = (workspace / path).as_uri()
+                    diagnostics = client.request('textDocument/diagnostic', {'textDocument': {'uri': uri}}, timeout=30)['items']
+                    kinds, mismatches, details = evaluate(expected, diagnostics, godot_warnings)
+                    message_mismatches += bool(mismatches)
+                    if args.strict_messages and mismatches:
+                        kinds = sorted({*kinds, 'message'})
+                        details = details + [f'  {m}' for m in mismatches]
+                    results[path] = {'status': expected['status'], 'kinds': kinds, 'details': details}
+            finally:
+                client.close()
     return results, skipped, message_mismatches
 
 
@@ -223,10 +255,17 @@ def gaps_path(minor, suite='diagnostics'):
     return GAPS_DIR / (f'{minor}.json' if suite == 'diagnostics' else f'{minor}-{suite}.json')
 
 
-def load_gaps(path):
+def load_gaps(path, entry, args):
     if not path.exists():
         return {}
-    return json.loads(path.read_text(encoding='utf-8')).get('cases', {})
+    data = json.loads(path.read_text(encoding='utf-8'))
+    if data['godot_ref'] == entry['ref'] or (args.write_gaps and not args.filter):
+        return data['cases']
+    message = f"{path.name} targets {data['godot_ref']}, expected {entry['ref']}"
+    if args.write_gaps or entry.get('blocking', True):
+        raise SystemExit(f'{message}; run the full suite with --write-gaps to refresh it')
+    print(f'{message}; running without a gap baseline', file=sys.stderr)
+    return {}
 
 
 def write_gaps(gap_file, entry, results, previous, filtered):
@@ -330,10 +369,10 @@ def run_selected(args, suite, title, run):
         entry = versions[minor]
         results, skipped, extra = run(minor, entry)
         gap_file = gaps_path(minor, suite)
-        gaps = load_gaps(gap_file)
+        gaps = load_gaps(gap_file, entry, args)
         if args.write_gaps:
             write_gaps(gap_file, entry, results, gaps, bool(args.filter))
-            gaps = load_gaps(gap_file)
+            gaps = load_gaps(gap_file, entry, args)
         version_failed = report(minor, entry, results, skipped, gaps, gap_file, args, title, extra)
         blocking = entry.get('blocking', True)
         if version_failed and not blocking:

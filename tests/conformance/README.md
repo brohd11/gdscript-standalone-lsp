@@ -19,8 +19,10 @@ shallow checkouts. A version marked `"blocking": false` reports results without
 failing the run. Use that for a version that is not released yet, or one that is
 still being brought up.
 
-To move a version to a new patch release, change its `ref` and `commit`, run the
-suites with `ARGS=--write-gaps`, and review the gap diff.
+Blocking runs and gap updates require the bundled API snapshot matching the pinned
+release. To move to a new release, update the manifest and generate the snapshot
+as described in [Development](../../docs/development.md#architecture). Run both
+suites in full with `ARGS=--write-gaps` and review the gap diffs.
 
 ## What is compared
 
@@ -34,8 +36,9 @@ Diagnostics (`godot_corpus.py`) use every `.gd` with a `.out` under `parser/`,
 | `GDTEST_ANALYZER_ERROR` | LSP error lines equal the `>> ERROR at line N` lines |
 | warnings (`~~ WARNING at line N: (CODE)`) | the same (line, code) pairs, for statuses where analysis passed |
 
-The workspace copies the corpus and enables warnings as Godot's runner does: every
-warning at warn level except `UNTYPED_DECLARATION` and `INFERRED_DECLARATION`.
+The workspace copies the corpus, targets its Godot minor, and enables warnings at
+warn level. `UNTYPED_DECLARATION` and `INFERRED_DECLARATION` are enabled for scripts
+with the corresponding `# enable` marker, matching Godot's test runner.
 Message text is report-only unless `--strict-messages` is given.
 
 Completion (`godot_completion.py`) removes the `➡` caret from each
@@ -45,10 +48,13 @@ Completion (`godot_completion.py`) removes the `➡` caret from each
 
 ## Gap files
 
-The pinned diagnostics corpora match completely: 610 cases for 4.6.3 and 496
-cases for 4.7.2. Their diagnostic gap files are empty. Exact message wording is
-still report-only, and completion maintains its separate gap files. The 4.8
-corpus remains informational and non-blocking.
+All three stable corpora gate CI against their gap files.
+
+| Godot release | Diagnostics matches | Completion matches |
+| --- | ---: | ---: |
+| 4.6.3 | 610/610 | 75/127 |
+| 4.7.2 | 496/496 | 75/127 |
+| 4.8.0 | 499/509 | 83/140 |
 
 `gaps/<minor>.json` (diagnostics) and `gaps/<minor>-completion.json` record the
 known differences, one case per line with its failure kinds. A run fails when:
@@ -72,5 +78,6 @@ matching cases and prints Godot's expected output next to the server's.
    (`GodotVersion`), so the older corpora keep passing. Godot sometimes merges
    small tests into grouped files, so check `removed` cases against the `added`
    ones before treating them as dropped behaviour.
-3. Seed `gaps/<new>.json` with `--write-gaps` and work through it.
+3. Bundle the matching API snapshot. Run diagnostics and completion with
+   `--write-gaps` to seed their gap files, then review the remaining gaps.
 4. Set `"blocking": true` once the version is released and its gaps are reviewed.

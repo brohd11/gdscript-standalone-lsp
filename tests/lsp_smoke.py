@@ -1833,24 +1833,31 @@ with tempfile.TemporaryDirectory(prefix="gdscript-lsp-regressions-") as temporar
 
 # Without --api, the bundled API is chosen by the project's config/features
 # version. Run against an installed package, this also checks share/gdscript-lsp.
-with tempfile.TemporaryDirectory(prefix="gdscript-lsp-api-selection-") as temporary:
-    selection_root = pathlib.Path(temporary).resolve()
-    (selection_root / "project.godot").write_text(
-        '[application]\nconfig/features=PackedStringArray("4.7", "Forward Plus")\n', encoding="utf-8")
-    (selection_root / "main.gd").write_text("extends Node\n", encoding="utf-8")
-    environment = os.environ.copy()
-    environment.pop("GDSCRIPT_LSP_API", None)
-    server = subprocess.Popen(
-        [str(binary)], cwd=outside_root, env=environment,
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    )
-    server.stdin.write(packet({"jsonrpc": "2.0", "id": 104, "method": "initialize",
-                               "params": {"rootUri": selection_root.as_uri()}}))
-    server.stdin.flush()
-    assert read_packet(server.stdout)["result"]["serverInfo"]["name"] == "gdscript-lsp"
-    selection_log = read_packet(server.stdout, skip_logs=False)
-    assert selection_log["method"] == "window/logMessage", selection_log
-    assert "Godot 4.7 project: using bundled Godot 4.7 API" in selection_log["params"]["message"], selection_log
-    stop_server(server)
+bundled_apis = sorted(pathlib.Path("data").glob("godot-*-extension-api.json"))
+assert bundled_apis, "No bundled Godot API metadata in data/"
+for snapshot in bundled_apis:
+    minor = snapshot.name.split("-")[1]
+    with tempfile.TemporaryDirectory(prefix="gdscript-lsp-api-selection-") as temporary:
+        selection_root = pathlib.Path(temporary).resolve()
+        (selection_root / "project.godot").write_text(
+            f'[application]\nconfig/features=PackedStringArray("{minor}", "Forward Plus")\n', encoding="utf-8")
+        (selection_root / "main.gd").write_text("extends Node\n", encoding="utf-8")
+        environment = os.environ.copy()
+        environment.pop("GDSCRIPT_LSP_API", None)
+        server = subprocess.Popen(
+            [str(binary)], cwd=outside_root, env=environment,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            server.stdin.write(packet({"jsonrpc": "2.0", "id": 104, "method": "initialize",
+                                       "params": {"rootUri": selection_root.as_uri()}}))
+            server.stdin.flush()
+            assert read_packet(server.stdout)["result"]["serverInfo"]["name"] == "gdscript-lsp"
+            selection_log = read_packet(server.stdout, skip_logs=False)
+            assert selection_log["method"] == "window/logMessage", selection_log
+            expected = f"Godot {minor} project: using bundled Godot {minor} API"
+            assert expected in selection_log["params"]["message"], selection_log
+        finally:
+            stop_server(server)
 
 print("lsp smoke test passed")
