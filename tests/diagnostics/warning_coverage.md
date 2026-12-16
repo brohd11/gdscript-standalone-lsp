@@ -82,16 +82,17 @@ ENUM_VARIABLE_WITHOUT_DEFAULT, CONFUSABLE_IDENTIFIER,
 CONFUSABLE_LOCAL_DECLARATION, CONFUSABLE_LOCAL_USAGE,
 CONFUSABLE_CAPTURE_REASSIGNMENT, CONFUSABLE_TEMPORARY_MODIFICATION (4.7+),
 INFERENCE_ON_VARIANT, NATIVE_METHOD_OVERRIDE, GET_NODE_DEFAULT_WITHOUT_ONREADY,
-ONREADY_WITH_EXPORT, EMPTY_FILE.
+ONREADY_WITH_EXPORT, EMPTY_FILE, ONREADY_WITH_CAST (4.8+),
+UNTYPED_DECLARATION (4.8+ when enabled).
 
-The pinned 4.6/4.7 corpora match completely under the documented comparison
-rules. This establishes parity for those fixtures, rather than every possible
-trigger of each warning.
+The pinned 4.6, 4.7, and 4.8 diagnostics corpora match under the documented
+comparison rules. These fixtures cover a subset of the possible triggers for
+each warning.
 
-UNTYPED_DECLARATION, INFERRED_DECLARATION, REDUNDANT_STATIC_UNLOAD, and
-ONREADY_WITH_CAST (Godot 4.8+) remain deferred. Godot's corpus runner enables
-the first two only for scripts with an explicit opt-in comment. The pinned
-4.6 and 4.7 fixtures suppress REDUNDANT_STATIC_UNLOAD.
+INFERRED_DECLARATION and REDUNDANT_STATIC_UNLOAD remain deferred. Godot's corpus
+runner enables UNTYPED_DECLARATION and INFERRED_DECLARATION only for scripts
+with the corresponding opt-in comment. The pinned fixtures suppress
+REDUNDANT_STATIC_UNLOAD.
 
 CONFUSABLE_IDENTIFIER uses a portable Unicode 16 ASCII skeleton table for mixed
 ASCII/non-ASCII identifiers. This covers the corpus; it does not reproduce every

@@ -146,7 +146,7 @@ private:
 	std::vector<const Symbol *> all_members(const ClassRecord &record,
 		MemberAccess access = MemberAccess::Instance) const;
 	ResolvedType resolve_static_reference(std::string expression, const ClassRecord *context,
-		std::unordered_set<std::string> &stack) const;
+		std::unordered_set<std::string> &stack, std::string *inheritance_error = nullptr) const;
 	ResolvedType resolve_static_symbol(const Symbol &symbol, std::unordered_set<std::string> &stack) const;
 	std::string native_base(const ClassRecord &record) const;
 	ResolvedType type_from_name(std::string name, const ClassRecord *context) const;

@@ -391,7 +391,15 @@ struct FunctionExtent {
 	bool valid = false;
 };
 
-FunctionExtent function_extent(std::string_view source, const std::vector<bool> &code, size_t start) {
+bool starts_statement(const SourceLexicalMap &lexical, size_t offset) {
+	if (lexical.code()[offset]) return true;
+	auto *span = lexical.span_at(offset);
+	// A dedented literal starts a new statement, but a line inside one does not.
+	return span && span->begin == offset && span->kind != SourceLexicalKind::Comment;
+}
+
+FunctionExtent function_extent(std::string_view source, const SourceLexicalMap &lexical, size_t start) {
+	const auto &code = lexical.code();
 	FunctionExtent result;
 	auto current_end = line_end(source, start);
 	auto cursor = start;
@@ -459,7 +467,7 @@ FunctionExtent function_extent(std::string_view source, const std::vector<bool> 
 		while (first < next_end && std::isspace(static_cast<unsigned char>(source[first]))) ++first;
 		auto clean = source.substr(first, next_end - first);
 		bool declaration = clean.starts_with("func ") || clean.starts_with("static func ") || clean.starts_with("class ");
-		if (first < next_end && code[first] && indentation_width(line) <= header_indent &&
+		if (first < next_end && starts_statement(lexical, first) && indentation_width(line) <= header_indent &&
 				((grouping == 0 && !continued) || declaration)) {
 			result.end = next == 0 ? 0 : next - 1;
 			break;
@@ -1028,12 +1036,12 @@ void Document::analyze() {
 					auto first = next;
 					while (first < end && std::isspace(static_cast<unsigned char>(source_[first]))) ++first;
 					auto rest = std::string_view(source_).substr(first);
-					if (first < end && code[first] && indentation_width(std::string_view(source_).substr(next)) <= indent &&
+					if (first < end && starts_statement(lexical(), first) && indentation_width(std::string_view(source_).substr(next)) <= indent &&
 							(grouping == 0 || rest.starts_with("func") || rest.starts_with("class") || rest.starts_with("static func"))) {
 						inner.symbol.range.end = byte_to_position(source_, next - 1);
 						break;
 					}
-					auto function = function_extent(source_, code, next);
+					auto function = function_extent(source_, lexical(), next);
 					if (function.valid) { next = function.end; continue; }
 					for (size_t index = next; index < end; ++index) {
 						if (!code[index]) continue;
@@ -1061,7 +1069,7 @@ void Document::analyze() {
 	// declaration. Replace both symbols and semantic syntax from isolated blocks;
 	// impl_->tree remains the original tree used for the next incremental edit.
 	for (size_t line = 0; line < source_.size();) {
-		auto extent = function_extent(source_, code, line);
+		auto extent = function_extent(source_, lexical(), line);
 		if (extent.valid) {
 			auto header_position = byte_to_position(source_, extent.keyword);
 			bool in_lambda = false;

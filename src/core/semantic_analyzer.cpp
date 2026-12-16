@@ -84,6 +84,7 @@ struct Value {
 	bool hard_type = true;
 	bool coroutine = false;
 	bool explicit_return_type = false;
+	const Symbol *untyped_script_callable = nullptr;
 	bool superclass_receiver = false;
 	bool native_property_copy = false;
 	bool temporary_native_property = false;
@@ -109,6 +110,22 @@ bool inferred_annotation(std::string_view value) {
 	std::string compact;
 	for (char character : value) if (!std::isspace(static_cast<unsigned char>(character))) compact += character;
 	return compact == ":=";
+}
+
+std::string normalized_color_name(std::string_view name) {
+	std::string result;
+	for (unsigned char character : name) {
+		if (std::string_view(" -_'.").find(character) == std::string_view::npos)
+			result += static_cast<char>(std::toupper(character));
+	}
+	return result;
+}
+
+bool is_html_color(std::string_view code) {
+	if (code.starts_with('#')) code.remove_prefix(1);
+	const auto length = code.size();
+	return (length == 3 || length == 4 || length == 6 || length == 8) &&
+			std::all_of(code.begin(), code.end(), [](unsigned char character) { return std::isxdigit(character); });
 }
 
 bool nullable_return_type(const ResolvedType &type) {
@@ -458,6 +475,20 @@ private:
 			level == WarningLevel::Error ? DiagnosticSeverity::Error : DiagnosticSeverity::Warning);
 	}
 
+	bool uses_godot_4_8_rules() const {
+		return workspace.target_version_ >= GodotVersion{4, 8, 0};
+	}
+
+	void warn_untyped_declaration(std::string_view kind, std::string_view name, Range range) {
+		if (uses_godot_4_8_rules())
+			warn("untyped-declaration", std::string(kind) + " \"" + std::string(name) + "\" has no static type.", range);
+	}
+
+	void warn_untyped_variable(const SyntaxNode &node) {
+		if (node.kind == "const_statement" || field(node, "type")) return;
+		if (auto *name = field(node, "name")) warn_untyped_declaration("Variable", document.text(*name), node.range);
+	}
+
 	void declare(const SyntaxNode &name, Value value, std::string unused = {}) {
 		auto spelling = text(document, name);
 		if (!functions.empty()) {
@@ -542,6 +573,27 @@ private:
 		return result;
 	}
 
+	ResolvedType inherited_return_constraint(const Symbol &function, const ClassRecord &owner) const {
+		auto *base = workspace.find_class(owner.base_class_id);
+		while (base) {
+			auto *parent = workspace.find_member(*base, function.name);
+			if (!parent) {
+				if (!uses_godot_4_8_rules()) return {};
+				break;
+			}
+			auto declaring = workspace.symbol_owners_.find(parent->id);
+			auto *context = declaring == workspace.symbol_owners_.end() ? base : workspace.find_class(declaring->second);
+			if (!parent->declared_type.empty()) return workspace.type_from_name(parent->declared_type, context);
+			if (!uses_godot_4_8_rules() || !context || parent->kind != SymbolKind::Method) return {};
+			base = workspace.find_class(context->base_class_id);
+		}
+		if (auto *native = workspace.native_api_.find_member(workspace.native_base(owner), function.name);
+				native && native->signature) {
+			return workspace.type_from_name(native->signature->return_type, &owner);
+		}
+		return {};
+	}
+
 	Value symbol_value(const Symbol &symbol, Position position) {
 		used_members.insert(symbol.id);
 		if (symbol.kind == SymbolKind::Constant) {
@@ -560,6 +612,8 @@ private:
 			result.constant = ConstantState::Runtime;
 			result.signatures.push_back(script_signature(symbol));
 			result.explicit_return_type = !symbol.declared_type.empty();
+			if (uses_godot_4_8_rules() && symbol.kind == SymbolKind::Method && !result.explicit_return_type)
+				result.untyped_script_callable = &symbol;
 			if (auto *owner_document = workspace.find_document(symbol.uri)) {
 				walk_syntax(owner_document->syntax_root(), [&](const SyntaxNode &node) {
 					if (!symbol.range.contains(node.range.start) && !node.range.contains(symbol.range.start)) return false;
@@ -1049,6 +1103,8 @@ private:
 		Value result{std::move(type), {}, true, false};
 		result.coroutine = callee.coroutine;
 		result.explicit_return_type = callee.explicit_return_type;
+		result.untyped_script_callable = callee.untyped_script_callable;
+		if (result.untyped_script_callable) result.callable_context_id = callee.callable_context_id;
 		result.suppress_invalid_constant = std::any_of(arguments.begin(), arguments.end(),
 			[](const Value &argument) { return argument.suppress_invalid_constant; });
 		if (combined_constant_state(arguments) != ConstantState::Constant) return result;
@@ -1070,6 +1126,31 @@ private:
 			}
 		}
 		return result;
+	}
+
+	void check_constant_call_arguments(const Value &callee, const std::vector<Value> &values,
+			const std::vector<const SyntaxNode *> &nodes, Range range) {
+		if (!uses_godot_4_8_rules() || values.empty() || combined_constant_state(values) != ConstantState::Constant) return;
+		if (callee.type.symbol_id == "builtin:char" && values.size() == 1) {
+			if (auto code = std::get_if<int64_t>(&values.front().reduced);
+					code && (*code <= 0 || (*code >= 0xd800 && *code <= 0xdfff) || *code > 0x10ffff)) {
+				add("invalid-character-code", "Invalid argument for \"char()\" function: " + std::to_string(*code) +
+						" is not a valid character code.", range);
+			}
+		}
+		if (callee.type.kind != TypeKind::Builtin || callee.type.name != "Color" || callee.type.instance || values.size() > 2) return;
+		auto code = std::get_if<std::string>(&values.front().reduced);
+		if (!code || values.front().type.name != "String" || is_html_color(*code)) return;
+		auto *color = workspace.native_api_.find_class("Color");
+		if (!color) return;
+		auto name = normalized_color_name(*code);
+		bool has_named_colors = false;
+		for (const auto &[member_name, member] : color->members) {
+			if (member.kind != SymbolKind::Constant) continue;
+			has_named_colors = true;
+			if (normalized_color_name(member_name) == name) return;
+		}
+		if (has_named_colors) add("invalid-color-code", "Invalid color code \"" + *code + "\".", nodes.front()->range);
 	}
 
 	Value call_value(Value callee, const SyntaxNode *arguments, Range range) {
@@ -1123,6 +1204,7 @@ private:
 				}
 			}
 			if (compatible) {
+				check_constant_call_arguments(callee, values, nodes, range);
 				for (size_t index = 0; index < values.size() && index < signature->arguments.size(); ++index) {
 					auto expected = workspace.type_from_name(signature->arguments[index].type, signature_context);
 					if (callee.type.symbol_id != "intrinsic:range" && expected.known() && !(expected.kind == TypeKind::Variant && signature->arguments[index].hard_type) && (!values[index].hard_type || (values[index].type.kind == TypeKind::Variant && values[index].constant != ConstantState::Constant)))
@@ -1514,6 +1596,13 @@ private:
 		if (node.kind == "await_expression") {
 			if (node.children.empty()) return {};
 			auto operand = evaluate(node.children.front());
+			if (operand.untyped_script_callable && is_call(node.children.front())) {
+				// A return type inferred from the body does not constrain await.
+				auto *owner = workspace.find_class(operand.callable_context_id);
+				auto inherited = owner ? inherited_return_constraint(*operand.untyped_script_callable, *owner) : ResolvedType{};
+				operand.type = inherited.known() ? std::move(inherited) : ResolvedType{TypeKind::Variant, "Variant"};
+				operand.untyped_script_callable = nullptr;
+			}
 			if ((!operand.coroutine || !is_call(node.children.front())) && operand.type.kind != TypeKind::Signal &&
 				((operand.hard_type && operand.type.kind != TypeKind::Variant) || operand.constant == ConstantState::Constant))
 				warn("redundant-await", "Await is unnecessary because the expression is not a coroutine or signal.", node.range);
@@ -1641,6 +1730,15 @@ private:
 		}
 		if (node.kind == "attribute") {
 			if (node.children.empty()) return {};
+			if (uses_godot_4_8_rules() && node.children.size() > 1) {
+				auto *receiver = unwrapped_expression(&node.children.front());
+				const auto &member = node.children[1];
+				auto *name = member.kind == "attribute_call" ? first_identifier(member) : nullptr;
+				if (receiver && receiver->kind == "identifier" && text(document, *receiver) == "self" &&
+						name && text(document, *name) == "free")
+					add("free-self", "Calling \"self.free()\" can lead to bugs and crashes. Consider using \"queue_free()\" instead.",
+							{node.range.start, member.range.end});
+			}
 			if ((node.children.front().kind == "binary_operator" || node.children.front().kind == "unary_operator") && node.children.size() > 1) {
 				std::vector<const SyntaxNode *> suffix;
 				for (size_t index = 1; index < node.children.size(); ++index) suffix.push_back(&node.children[index]);
@@ -1675,6 +1773,8 @@ private:
 		for (const auto &parameter : parameters->children) {
 			auto *identifier = first_identifier(parameter);
 			if (!identifier) continue;
+			if (!field(parameter, "type") && !parameter.has_error)
+				warn_untyped_declaration("Parameter", document.text(*identifier), parameter.range);
 			if (auto *value = field(parameter, "value")) {
 				auto initial = require_value(evaluate(*value), value->range);
 				if (auto *type = field(parameter, "type"); type && inferred_annotation(text(document, *type)) && initial.resolved && !initial.hard_type)
@@ -1725,18 +1825,16 @@ private:
 		static_context = function && function->is_static;
 		current_function = function ? function->name : "";
 		auto *body = field(node, "body");
+		if (function && !field(node, "return_type") && !node.has_error)
+			warn_untyped_declaration("Function", function->name, function->selection_range);
 		if (!body) { current_class = saved_class; static_context = saved_static; current_function = saved_function; return; }
 		scopes.emplace_back();
 		if (node.has_error || body->has_error) for (auto &frame : functions) frame.damaged = true;
 		functions.push_back({{}, node.has_error || body->has_error});
 		bind_parameters(field(node, "parameters"), function);
 		auto expected = function && !function->declared_type.empty() ? workspace.type_from_name(function->declared_type, current_class) : ResolvedType{};
-		if (function && function->declared_type.empty() && workspace.target_version_ >= GodotVersion{4, 7, 0} && current_class) {
-			if (auto *base = workspace.find_class(current_class->base_class_id)) {
-				if (auto *parent = workspace.find_member(*base, function->name); parent && !parent->declared_type.empty()) expected = workspace.type_from_name(parent->declared_type, base);
-			} else if (auto *native = workspace.native_api_.find_member(workspace.native_base(*current_class), function->name); native && native->signature)
-				expected = workspace.type_from_name(native->signature->return_type, current_class);
-		}
+		if (function && function->declared_type.empty() && workspace.target_version_ >= GodotVersion{4, 7, 0} && current_class)
+			expected = inherited_return_constraint(*function, *current_class);
 		analyze_block(*body, expected);
 		if (function && !body->has_error && expected.known() && expected.kind != TypeKind::Void && !always_returns(*body)) {
 			add("missing-return-path", "Not all code paths return a value of type \"" + expected.display() + "\".", function->selection_range);
@@ -1751,6 +1849,11 @@ private:
 	void analyze_lambda(const SyntaxNode &node) {
 		auto *body = field(node, "body");
 		if (!body) return;
+		if (!field(node, "return_type") && !node.has_error) {
+			auto *name = field(node, "name");
+			warn_untyped_declaration("Function", name ? document.text(*name) : "<anonymous lambda>",
+					name ? name->range : node.range);
+		}
 		scopes.emplace_back();
 		if (node.has_error || body->has_error) for (auto &frame : functions) frame.damaged = true;
 		functions.push_back({{}, node.has_error || body->has_error});
@@ -1808,6 +1911,7 @@ private:
 		binding.callable = initializer.callable;
 		binding.signatures = initializer.signatures;
 		binding.coroutine = initializer.coroutine;
+		if (binding.callable) binding.untyped_script_callable = initializer.untyped_script_callable;
 		binding.callable_context_id = initializer.callable_context_id;
 		if (node.kind == "const_statement") {
 			binding.immutable = true;
@@ -1968,6 +2072,7 @@ private:
 		if (node.kind == "variable_statement" || node.kind == "const_statement" ||
 			node.kind == "export_variable_statement" || node.kind == "onready_variable_statement") {
 			if (node.has_error) return;
+			warn_untyped_variable(node);
 			Value initializer;
 			if (auto *value = field(node, "value")) initializer = require_value(evaluate(*value), value->range);
 			check_declared_assignment(node, initializer);
@@ -1981,7 +2086,7 @@ private:
 		if (node.kind == "expression_statement") {
 			if (node.has_error) return;
 			if (trim(document.text(node)) == "void") return; // Rejected by the structural parser checks.
-			if (node.children.size() == 1 && node.children.front().kind == "string") return;
+			if (!uses_godot_4_8_rules() && node.children.size() == 1 && node.children.front().kind == "string") return;
 			for (const auto &child : node.children) {
 				auto value = evaluate(child);
 				if (value.coroutine && child.kind != "await_expression") warn("missing-await", "Coroutine call should be awaited.", child.range);
@@ -2066,6 +2171,8 @@ private:
 					if (!compatible_value(expected, text(document, pair).find('=') != std::string::npos && key->kind == "identifier" ? constant_value({TypeKind::Builtin, "String"}, text(document, *key)) : evaluate(*key))) { add("iteration-type", "Dictionary key is incompatible with the iterator type.", node.range); break; }
 				binding.type = expected;
 				binding.hard_type = true;
+			} else if (left && (binding.type.kind == TypeKind::Variant || !binding.hard_type) && !node.has_error) {
+				warn_untyped_declaration("Iterator variable", document.text(*left), left->range);
 			}
 			analyze_scoped_body(field(node, "body"), expected_return,
 				left ? std::optional(std::pair{text(document, *left), binding}) : std::nullopt);
@@ -2139,6 +2246,7 @@ private:
 	void validate_classes() {
 		for (const auto &record : document.classes()) {
 			auto *base = workspace.find_class(record.base_class_id);
+			auto native_base = workspace.native_base(record);
 			if (workspace.native_api_.is_builtin_class(record.symbol.name)) add("builtin-shadow", "Class hides a built-in type.", record.symbol.selection_range);
 			if (record.base_class_id.starts_with("native:") && workspace.native_api_.singleton_type(record.base_class_id.substr(7)))
 				{
@@ -2185,13 +2293,25 @@ private:
 					if (!named_use) warn("unused-signal", "Signal is declared but never explicitly used.", member.selection_range);
 				}
 				if (workspace.native_api_.is_builtin_class(member.name)) add("builtin-shadow", "Member hides a built-in type.", member.selection_range);
-				if (base && member.kind != SymbolKind::Method && workspace.find_member(*base, member.name))
+				if (base && member.kind != SymbolKind::Method && member.kind != SymbolKind::Constructor && workspace.find_member(*base, member.name))
 					add("inherited-member-conflict", "Member already exists in a parent class.", member.selection_range);
-				if (member.kind == SymbolKind::Variable && workspace.native_api_.find_member(workspace.native_base(record), member.name))
-					add("native-member-conflict", "Member already exists in a native base class.", member.selection_range);
+				if (member.kind != SymbolKind::Method && member.kind != SymbolKind::Constructor) {
+					auto *native_member = workspace.native_api_.find_member(native_base, member.name);
+					if (uses_godot_4_8_rules()) {
+						if (native_member && (native_member->kind == SymbolKind::Event ||
+								native_member->kind == SymbolKind::Property || native_member->kind == SymbolKind::Constant)) {
+							add("native-member-conflict", "Member already exists in a native base class.", member.selection_range);
+						} else if (!native_base.empty() && workspace.native_api_.has_class(member.name) &&
+								!workspace.native_api_.is_builtin_class(member.name)) {
+							add("native-class-shadow", "The member \"" + member.name + "\" shadows a native class.", member.selection_range);
+						}
+					} else if (member.kind == SymbolKind::Variable && native_member) {
+						add("native-member-conflict", "Member already exists in a native base class.", member.selection_range);
+					}
+				}
 				if (member.kind != SymbolKind::Method) continue;
 				const Symbol *parent = base ? workspace.find_member(*base, member.name) : nullptr;
-				const NativeMember *native = parent ? nullptr : workspace.native_api_.find_member(workspace.native_base(record), member.name);
+				const NativeMember *native = parent ? nullptr : workspace.native_api_.find_member(native_base, member.name);
 				if (!parent && (!native || native->kind != SymbolKind::Method)) continue;
 				if (native && !native->is_virtual) {
 					warn("native-method-override", "Method overrides a native method that is not virtual.", member.selection_range);
@@ -2218,15 +2338,86 @@ private:
 		}
 	}
 
+	void check_named_accessors(const SyntaxNode &node, const ResolvedType &property_type) {
+		auto *accessors = field(node, "setget");
+		if (!accessors || !current_class) return;
+		const bool check_pair = uses_godot_4_8_rules();
+		ResolvedType getter_type, setter_type;
+		for (const auto &candidate : accessors->children) {
+			const bool getter = candidate.kind == "getter";
+			if (!getter && candidate.kind != "setter") continue;
+			auto name = text(document, candidate);
+			const Symbol *method = nullptr;
+			if (check_pair) {
+				auto found = std::find_if(current_class->members.begin(), current_class->members.end(),
+						[&](const Symbol &member) { return member.kind == SymbolKind::Method && member.name == name; });
+				if (found != current_class->members.end()) method = &*found;
+			} else {
+				method = workspace.find_member(*current_class, name);
+			}
+			if (!method) {
+				if (check_pair) add("missing-accessor", std::string(getter ? "Getter" : "Setter") + " \"" + name + "\" not found.", node.range);
+				continue;
+			}
+			ResolvedType type;
+			if (check_pair) {
+				const Symbol *parameter = nullptr;
+				size_t parameter_count = 0;
+				for (const auto &child : method->children) if (child.is_parameter && !child.is_variadic) {
+					parameter = &child;
+					++parameter_count;
+				}
+				if (parameter_count != (getter ? 0u : 1u) || (getter && method->declared_type == "void")) {
+					add("accessor-signature", "Function \"" + name + "\" cannot be used as " +
+							(getter ? "getter" : "setter") + " because of its signature.", node.range);
+					continue;
+				}
+				const auto &declared = getter ? method->declared_type : parameter->declared_type;
+				if (!getter && parameter->is_inferred) {
+					std::vector<std::string> stack;
+					type = workspace.type_of_symbol(*parameter, document, parameter->range.start, stack);
+				} else {
+					type = resolve_type_name(declared.empty() ? "Variant" : declared);
+				}
+			} else if (getter) {
+				std::vector<std::string> stack;
+				type = workspace.callable_return_type(*method, document, stack);
+			} else {
+				auto signature = script_signature(*method);
+				if (!signature.arguments.empty()) type = resolve_type_name(signature.arguments.front().type);
+			}
+			if (!workspace.is_assignable(property_type, type)) {
+				add("accessor-type", "Accessor type does not match the property type.", node.range);
+				continue;
+			}
+			(getter ? getter_type : setter_type) = std::move(type);
+		}
+		if (check_pair && getter_type.known() && setter_type.known() &&
+				(!field(node, "type") || property_type.kind == TypeKind::Variant) &&
+				!workspace.is_assignable(getter_type, setter_type)) {
+			add("accessor-type", "Getter with type \"" + getter_type.display() + "\" cannot be used along with setter of type \"" +
+					setter_type.display() + "\".", node.range);
+		}
+	}
+
 	void analyze_class_container(const SyntaxNode &container) {
 		for (const auto &node : container.children) {
 			if (node.kind == "function_definition" || node.kind == "constructor_definition") analyze_function(node);
 			else if (node.kind == "class_definition") {
 				if (auto *body = field(node, "body")) analyze_class_container(*body);
+			} else if (node.kind == "expression_statement" && uses_godot_4_8_rules() && !node.has_error) {
+				if (auto *literal = child_kind(node, "string"))
+					warn("standalone-expression", "Standalone expression (the line may have no effect).", literal->range);
+			} else if (node.kind == "signal_statement" && uses_godot_4_8_rules() && !node.has_error) {
+				if (auto *parameters = child_kind(node, "parameters")) for (const auto &parameter : parameters->children) {
+					if (!field(parameter, "type")) if (auto *name = first_identifier(parameter))
+						warn_untyped_declaration("Parameter", document.text(*name), parameter.range);
+				}
 			} else if (node.kind == "variable_statement" || node.kind == "const_statement" ||
 				node.kind == "export_variable_statement" || node.kind == "onready_variable_statement") {
 				if (node.has_error) continue;
 				if (node.kind == "const_statement") continue; // Resolved by the member-constant prepass.
+				warn_untyped_variable(node);
 				auto *saved = current_class;
 				auto saved_static = static_context;
 				static_context = child_kind(node, "static_keyword") != nullptr;
@@ -2234,9 +2425,25 @@ private:
 				Value initializer;
 				if (auto *value = field(node, "value")) initializer = require_value(evaluate(*value), value->range);
 				check_declared_assignment(node, initializer);
-				auto annotation_text = child_kind(node, "annotations") ? text(document, *child_kind(node, "annotations")) : "";
-				bool onready = annotation_text.find("@onready") != std::string::npos;
-				if (onready && annotation_text.find("@export") != std::string::npos) warn("onready-with-export", "Exported variables should not use onready.", node.range);
+				bool onready = node.kind == "onready_variable_statement";
+				bool exported = node.kind == "export_variable_statement";
+				if (auto *annotations = child_kind(node, "annotations")) for (const auto &annotation : annotations->children) {
+					if (annotation.kind != "annotation") continue;
+					auto *name = first_identifier(annotation);
+					if (!name) continue;
+					auto spelling = document.text(*name);
+					onready |= spelling == "onready";
+					exported |= spelling == "export" || spelling.starts_with("export_");
+				}
+				if (onready && exported) warn("onready-with-export", "Exported variables should not use onready.", node.range);
+				if (onready && uses_godot_4_8_rules()) {
+					auto *cast = unwrapped_expression(field(node, "value"));
+					if (cast && cast->kind == "binary_operator" && operation(*cast) == "as") {
+						auto *operand = unwrapped_expression(field(*cast, "left"));
+						if (operand && operand->kind == "get_node")
+							warn("onready-with-cast", "Prefer assigning the node directly to an explicitly typed variable to get an error if the type is wrong.", cast->range);
+					}
+				}
 				if (!onready) if (auto *value = field(node, "value")) {
 					bool uses_node = false;
 					walk_syntax(*value, [&](const SyntaxNode &part) {
@@ -2248,19 +2455,7 @@ private:
 				}
 				ResolvedType property_type;
 				if (auto *type_node = field(node, "type")) property_type = inferred_annotation(text(document, *type_node)) ? initializer.type : resolve_type_name(text(document, *type_node));
-				if (auto *accessors = field(node, "setget")) walk_syntax(*accessors, [&](const SyntaxNode &candidate) {
-					if (candidate.kind != "getter" && candidate.kind != "setter") return true;
-					auto *method = current_class ? workspace.find_member(*current_class, text(document, candidate)) : nullptr;
-					if (!method) return false;
-					auto signature = script_signature(*method);
-					ResolvedType type;
-					if (candidate.kind == "getter") {
-						std::vector<std::string> stack;
-						type = workspace.callable_return_type(*method, document, stack);
-					} else if (!signature.arguments.empty()) type = resolve_type_name(signature.arguments.front().type);
-					if (type.known() && property_type.known() && !workspace.is_assignable(property_type, type)) add("accessor-type", "Accessor type does not match the property type.", node.range);
-					return false;
-				});
+				check_named_accessors(node, property_type);
 				walk_syntax(node, [&](const SyntaxNode &candidate) {
 					if (candidate.kind == "set_body") analyze_accessor(candidate, {TypeKind::Void, "void"}, property_type);
 					else if (candidate.kind == "get_body") analyze_accessor(candidate, property_type);

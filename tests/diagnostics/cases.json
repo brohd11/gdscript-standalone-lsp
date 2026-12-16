@@ -3155,6 +3155,83 @@
       "warnings": false
     },
     {
+      "name": "godot_4_8_valid_color_and_character_arguments",
+      "source": "const SHADE = \"Light Slate-Gray\"\nconst LETTER = 0x10FFFF\nfunc test(dynamic_color: String, dynamic_code: int):\n    print(Color(SHADE), Color(\"#abc8\"), Color(\"a1b2c3\", 0.5))\n    print(Color(dynamic_color), char(dynamic_code), char(LETTER), char(0xE000))\n",
+      "api": "data/godot-4.8-extension-api.json",
+      "expected": [],
+      "warnings": false
+    },
+    {
+      "name": "godot_4_8_free_other_object_and_queue_free_self",
+      "source": "extends Node\nfunc test(other: Node):\n    other.free()\n    self.get_child(0).free()\n    self.queue_free()\n",
+      "api": "data/godot-4.8-extension-api.json",
+      "expected": [],
+      "warnings": false
+    },
+    {
+      "name": "godot_4_8_onready_cast_warns_only_on_node_shorthand",
+      "source": "extends Node\n@onready var direct: Node2D = $Child\n@onready var ordinary_call = get_node(\"Child\") as Node2D\n@onready var cast_node = $Child as Node2D\n",
+      "api": "data/godot-4.8-extension-api.json",
+      "settings": "gdscript/warnings/onready_with_cast=1\n",
+      "expected": [
+        {
+          "code": "onready-with-cast",
+          "severity": 2,
+          "range": {
+            "start": {
+              "line": 3,
+              "character": 25
+            }
+          }
+        }
+      ],
+      "warnings": true
+    },
+    {
+      "name": "godot_4_8_legal_nested_base_aliases",
+      "source": "class_name NestingExample\nclass Peer:\n    pass\nclass FromSibling extends Peer:\n    pass\nclass Cluster:\n    class Base:\n        pass\n    const ParentAlias = Base\n    class FromAlias extends ParentAlias:\n        pass\nclass FromQualified extends Cluster.Base:\n    pass\nclass FromOuter extends NestingExample:\n    pass\nclass FromFile extends \"res://external.gd\".Parent:\n    pass\n",
+      "files": {"external.gd": "class Parent:\n    pass\n"},
+      "api": "data/godot-4.8-extension-api.json",
+      "expected": [],
+      "warnings": false
+    },
+    {
+      "name": "godot_4_8_await_preserves_declared_return_type",
+      "source": "extends Node\nfunc actual() -> int:\n    await ready\n    return 7\nfunc test():\n    var valid: int = await actual()\n    var wrong: String = await actual()\n",
+      "api": "data/godot-4.8-extension-api.json",
+      "expected": [
+        {
+          "code": "type-mismatch",
+          "severity": 1,
+          "range": {
+            "start": {
+              "line": 6,
+              "character": 4
+            }
+          }
+        }
+      ],
+      "warnings": false
+    },
+    {
+      "name": "godot_4_8_await_preserves_return_type_through_untyped_overrides",
+      "source": "class Base extends Node:\n    func fetch() -> int:\n        await ready\n        return 1\nclass Middle extends Base:\n    func fetch():\n        return await super.fetch()\nclass Child extends Middle:\n    func fetch():\n        return await super.fetch()\nfunc test(child: Child):\n    var wrong: String = await child.fetch()\n",
+      "api": "data/godot-4.8-extension-api.json",
+      "expected": [
+        {
+          "code": "type-mismatch",
+          "severity": 1,
+          "range": {
+            "start": {
+              "line": 11,
+              "character": 4
+            }
+          }
+        }
+      ],
+      "warnings": false
+    },
+    {
       "name": "enum_implicit_zero_after_negative",
       "source": "enum Choice { NEGATIVE = -1, ZERO }\nvar choice: Choice\nfunc test():\n    print(choice)\n",
       "warnings": true,

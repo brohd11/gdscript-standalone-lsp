@@ -54,7 +54,7 @@ All three stable corpora gate CI against their gap files.
 | --- | ---: | ---: |
 | 4.6.3 | 610/610 | 75/127 |
 | 4.7.2 | 496/496 | 75/127 |
-| 4.8.0 | 499/509 | 83/140 |
+| 4.8.0 | 509/509 | 83/140 |
 
 `gaps/<minor>.json` (diagnostics) and `gaps/<minor>-completion.json` record the
 known differences, one case per line with its failure kinds. A run fails when:

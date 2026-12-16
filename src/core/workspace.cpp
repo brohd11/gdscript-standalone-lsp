@@ -741,7 +741,9 @@ void Workspace::rebuild_registry() {
 			auto extension = trim(record->extends_text);
 			if (extension.empty()) extension = "RefCounted";
 			std::unordered_set<std::string> stack;
-			auto resolved = resolve_static_reference(extension, record, stack);
+			record->inheritance_error.clear();
+			auto resolved = resolve_static_reference(extension, record, stack,
+					target_version_ >= GodotVersion{4, 8, 0} ? &record->inheritance_error : nullptr);
 			if (resolved.kind == TypeKind::ScriptClass) record->base_class_id = resolved.symbol_id;
 			else if (resolved.kind == TypeKind::NativeClass) record->base_class_id = "native:" + resolved.name;
 			changed = changed || !record->base_class_id.empty();
@@ -750,7 +752,7 @@ void Workspace::rebuild_registry() {
 	}
 	for (auto &[id, record] : classes_) {
 		(void)id;
-		if (record->base_class_id.empty()) {
+		if (record->base_class_id.empty() && record->inheritance_error.empty()) {
 			auto extension = trim(record->extends_text);
 			if (extension.empty()) extension = "RefCounted";
 			record->inheritance_error = "Could not resolve super class \"" + extension + "\".";
@@ -1060,7 +1062,7 @@ ResolvedType Workspace::resolve_static_symbol(const Symbol &symbol, std::unorder
 }
 
 ResolvedType Workspace::resolve_static_reference(std::string expression, const ClassRecord *context,
-		std::unordered_set<std::string> &stack) const {
+		std::unordered_set<std::string> &stack, std::string *inheritance_error) const {
 	expression = trim(expression);
 	if (expression.empty()) return ResolvedType::unknown();
 
@@ -1118,16 +1120,15 @@ ResolvedType Workspace::resolve_static_reference(std::string expression, const C
 		if (!split_parts(expression) || parts.empty()) return ResolvedType::unknown(expression);
 		auto root = parts.front();
 		parts.erase(parts.begin());
-		for (auto *scope = context; scope && !current.known();) {
+		// A class declaration can see its enclosing scopes, but its own members
+		// are unavailable while resolving that declaration's base.
+		auto *initial_scope = inheritance_error && context ? enclosing_class(*context) : context;
+		for (auto *scope = initial_scope; scope && !current.known(); scope = enclosing_class(*scope)) {
 			if (auto *member = find_member(*scope, root)) current = resolve_static_symbol(*member, stack);
 			if (!current.known()) {
 				auto inner_id = scope->symbol.id + "." + root;
 				if (auto *inner = find_class(inner_id)) current = {TypeKind::ScriptClass, inner->symbol.name, inner_id, false};
 			}
-			auto separator = scope->symbol.id.rfind('.');
-			auto script_end = scope->symbol.id.find(".gd");
-			if (separator == std::string::npos || script_end == std::string::npos || separator <= script_end + 2) break;
-			scope = find_class(scope->symbol.id.substr(0, separator));
 		}
 		if (!current.known()) if (auto found = global_classes_.find(root); found != global_classes_.end()) {
 			current = {TypeKind::ScriptClass, root, found->second, false};
@@ -1142,6 +1143,10 @@ ResolvedType Workspace::resolve_static_reference(std::string expression, const C
 
 	for (const auto &part : parts) {
 		if (current.kind == TypeKind::ScriptClass) {
+			if (inheritance_error && context && current.symbol_id == context->symbol.id) {
+				*inheritance_error = "Classes can not inherit from their own members.";
+				return ResolvedType::unknown(expression);
+			}
 			auto *record = find_class(current.symbol_id);
 			if (!record) return ResolvedType::unknown(expression);
 			auto *member = find_member(*record, part);
@@ -1168,6 +1173,11 @@ ResolvedType Workspace::resolve_static_reference(std::string expression, const C
 			return ResolvedType::unknown(expression);
 		}
 		if (!current.known()) return ResolvedType::unknown(expression);
+	}
+	if (inheritance_error && context && current.kind == TypeKind::ScriptClass &&
+			current.symbol_id.starts_with(context->symbol.id + ".")) {
+		*inheritance_error = "Classes can not inherit from their own members.";
+		return ResolvedType::unknown(expression);
 	}
 	return current;
 }

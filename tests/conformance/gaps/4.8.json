@@ -2,15 +2,5 @@
 	"godot_ref": "4.8-stable",
 	"note": "Known differences from the Godot corpus. Fill in a reason when a gap is deliberate.",
 	"cases": {
-		"analyzer/errors/compile_time_errors.gd": {"kinds": ["missing-error"], "reason": "Missing compile-time validation of invalid Color strings and char() arguments."},
-		"analyzer/errors/free_self.gd": {"kinds": ["missing-error"], "reason": "Missing the diagnostic for freeing self."},
-		"analyzer/errors/inner_base.gd": {"kinds": ["missing-error-line"], "reason": "Inner classes with unresolved or self-owned base classes miss inheritance diagnostics."},
-		"analyzer/errors/properties.gd": {"kinds": ["extra-error-line", "missing-error-line"], "reason": "Getter and setter type compatibility differs for inferred properties."},
-		"analyzer/errors/shadowing.gd": {"kinds": ["missing-error-line"], "reason": "Missing errors for a member shadowing a native class and a redeclared native signal."},
-		"analyzer/warnings/onready_with_cast.gd": {"kinds": ["missing-warning"], "reason": "ONREADY_WITH_CAST is recognized by warning annotations and is still missing from analyzer output."},
-		"analyzer/warnings/untyped_declaration.gd": {"kinds": ["missing-warning"], "reason": "The corpus opts in to UNTYPED_DECLARATION, which the analyzer has yet to emit."},
-		"parser/warnings/standalone_expression.gd": {"kinds": ["missing-warning"], "reason": "Missing STANDALONE_EXPRESSION warnings on bare string literals."},
-		"runtime/errors/untyped_override_return_incompatible_value_coroutine.gd": {"kinds": ["extra-error"], "reason": "The LSP reports incompatible coroutine returns and assignments at analysis time. Godot reports the failure at runtime."},
-		"runtime/features/member_info.gd": {"kinds": ["extra-error"], "reason": "The LSP flags valid subclass constructors as duplicate inherited members."}
 	}
 }
